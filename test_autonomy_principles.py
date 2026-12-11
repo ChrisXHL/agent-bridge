@@ -24,5 +24,20 @@ class AutonomyPrinciplesTest(unittest.TestCase):
         self.assertIn(AUTONOMY_PRINCIPLES.strip(), _task_template(cfg, {}, 'p2p', 'oc_x', 'ou_x'))
 
 
+    def test_local_timezone_is_stated(self):
+        from unittest import mock
+        import assistant_prompt
+        self.assertIn(assistant_prompt.LOCAL_TIMEZONE, autonomy_principles())
+        self.assertIn('不要自行假设 Asia/Shanghai', autonomy_principles())
+        with mock.patch.dict('os.environ', {'TZ': 'Asia/Taipei'}):
+            self.assertEqual(assistant_prompt.local_timezone_name(), 'Asia/Taipei')
+
+    def test_schedule_instruction_names_local_zone(self):
+        import inspect, assistant_schedules
+        source = inspect.getsource(assistant_schedules.instruction)
+        self.assertIn('LOCAL_TIMEZONE', source)
+        self.assertNotIn('--timezone 用户所在时区', source)
+
+
 if __name__ == '__main__':
     unittest.main()

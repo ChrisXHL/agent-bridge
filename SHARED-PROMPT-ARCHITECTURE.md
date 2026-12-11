@@ -40,3 +40,9 @@
 ## 基础工作原则（所有助手通用）
 
 `assistant_prompt.AUTONOMY_PRINCIPLES`（自主执行与权限原则）在运行时注入每一条助手任务：飞书私聊/群聊（`feishu_worker`，位于业务 Prompt 之后、追加规则之前，属于可压缩的静态规则）、定时任务（`assistant_schedules`）、助手间协作子任务（`assistant_collaboration`）、微信与其他平台插件（`weixin_bridge`、`platform_channel`）。它不写进任何助手自己的 Prompt，因此现有和以后新建的助手都自动具备，修改只需改这一处。
+
+## 2026-12-02 补齐剩余 4 位
+
+用户要求所有群和私聊统一 Prompt。补迁移：OpenClaw（资讯写作）以「AI 资讯升级」群为主版本，并在「42HOW 视频翻译」群停用（该群由翻译配音助手负责）；RoboAtlas 网页分析助手以同名群版本为主；SEO 核心关键词助手两群一致直接迁移；脚本整理与动效画面助手的 11-11 遗留未提交消息自带冻结路由，不受影响，手动迁移。现在除任务管家、助手管理员两个专用控制角色外，37 位全部为共享 Prompt。备份在 CodexBridgeV2/prompt-policy-backups/。
+
+同日：feishu_worker 对 230027/230002 的读群历史失败改为 10 分钟退避、每小时一行日志；回复已撤回消息（230011）不再无限重试；feishu_supervisor 支持日志被原地截断；新增 scripts/rotate-bridge-logs.py 与 launchd dev.codex.bridge.log-rotate（每小时，>20MB 轮转，保留 2 份 gz）。原文件备份在 backups/20261202-poll-log-noise/。

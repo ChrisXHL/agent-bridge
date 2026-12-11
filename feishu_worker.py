@@ -12,7 +12,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from functools import cache
 from pathlib import Path
 from urllib import request
 from urllib.error import HTTPError
@@ -26,6 +27,10 @@ from assistant_consent import parse as parse_consent
 from assistant_prompt import autonomy_principles, business_template, delivery_context, is_shared
 
 LOG = logging.getLogger("codex_bridge.feishu")
+
+
+class ReplyTargetGone(RuntimeError):
+    """Feishu 230011: the message being replied to was recalled."""
 BARE_MENTION_HINT = "收到 @，但这条消息里没有内容。请引用要处理的消息再 @我，并写一句要做什么（例如「按这几个尺寸导出」），我就开始处理。"
 NOTIFY_STATUSES = {"已完成", "失败", "已停止", "需要你处理"}
 # Follow-ups in the same backend thread skip the unchanged business template and
@@ -79,7 +84,9 @@ class Inbox:
             for column in ('connection_id','app_id','route_json','chat_type'):
                 if column not in columns:
                     db.execute('ALTER TABLE inbound ADD COLUMN '+column+' TEXT')
-            for column,kind in (('ack_status','TEXT'),('ack_id','TEXT'),('ack_last_attempt','REAL')):
+            for column,kind in (('ack_status','TEXT'),('ack_id','TEXT'),('ack_last_attempt','REAL'),
+                                ('submit_failures','INTEGER'),('submit_error','TEXT'),
+                                ('submit_first_failed','REAL'),('submit_notice_id','TEXT')):
                 if column not in columns:
                     db.execute('ALTER TABLE inbound ADD COLUMN '+column+' '+kind)
             install_media(db)
@@ -255,6 +262,20 @@ class Inbox:
             db.execute("UPDATE inbound SET task_id=?,updated_at=? WHERE message_id=? AND task_id IS NULL",
                        (task_id, time.time(), message_id))
 
+    def record_submit_failure(self, message_id, error):
+        """Count a failed hand-off to Bridge; the row stays pending and is retried."""
+        now = time.time()
+        with self.db() as db:
+            db.execute("""UPDATE inbound SET submit_failures=COALESCE(submit_failures,0)+1,
+                submit_error=?, submit_first_failed=COALESCE(submit_first_failed,?), updated_at=?
+                WHERE message_id=? AND task_id IS NULL""", (error[:300], now, now, message_id))
+            row = db.execute('SELECT * FROM inbound WHERE message_id=?', (message_id,)).fetchone()
+        return dict(row) if row else None
+
+    def mark_submit_notice(self, message_id, outbound_id):
+        with self.db() as db:
+            db.execute('UPDATE inbound SET submit_notice_id=? WHERE message_id=?', (outbound_id, message_id))
+
     def mark_notified(self, message_id, status, outbound_id):
         with self.db() as db:
             db.execute(
@@ -397,6 +418,8 @@ class FeishuSender:
         )
         response = self.client.im.v1.message.reply(req)
         if not response.success():
+            if str(response.code) == "230011":
+                raise ReplyTargetGone("Feishu reply failed: code=230011")
             raise RuntimeError("Feishu reply failed: code=" + str(response.code))
         return getattr(response.data, "message_id", None)
 
@@ -412,6 +435,18 @@ class FeishuSender:
             token=getattr(response.data,'page_token',None)
             if not getattr(response.data,'has_more',False) or not token:break
         return members
+
+    def list_chat_bots(self,chat_id):
+        """Bots in the group (GET /im/v1/chats/:chat_id/members/bots); the member list omits them."""
+        lark=self.lark
+        req=(lark.BaseRequest.builder().http_method(lark.HttpMethod.GET)
+             .uri('/open-apis/im/v1/chats/:chat_id/members/bots').paths({'chat_id':chat_id})
+             .token_types({lark.AccessTokenType.TENANT}).build())
+        response=self.client.request(req)
+        body=json.loads(response.raw.content or b'{}')
+        if body.get('code')!=0:raise RuntimeError('Feishu chat bots code='+str(body.get('code')))
+        return [{'open_id':b['bot_id'],'name':b.get('bot_name') or '','bot':True}
+                for b in (body.get('data') or {}).get('items') or [] if b.get('bot_id')]
 
     def send_group(self,chat_id,request_id,body):
         stable=str(uuid.uuid5(uuid.NAMESPACE_URL,'codex-bridge-v2:group:'+chat_id+':'+request_id))
@@ -433,13 +468,18 @@ def mentions_all(message):
 
 
 class FeishuAdapter:
-    def __init__(self, config, inbox, bridge, sender, client_factory=None, *, config_path=None):
+    def __init__(self, config, inbox, bridge, sender, client_factory=None, *,
+                 config_path=None, mention_ledger=None):
         self.config, self.inbox, self.bridge, self.sender = config, inbox, bridge, sender
         self.client_factory=client_factory
         self.config_path = config_path
+        self.mention_ledger = mention_ledger
         self.clients={}
         self.media=MediaReceiver(inbox,sender)
         self.next_bot_poll=0.0
+        self.bot_poll_start_cursors = {}
+        # chat -> (skip_until, last_logged); persistent Feishu refusals are not retried every 20s.
+        self.bot_poll_backoff = {}
 
     def current_config(self):
         if self.config_path is None:
@@ -467,6 +507,37 @@ class FeishuAdapter:
         except Exception:
             LOG.warning('Feishu receipt pending message_id=%s',message_id)
 
+    # Tell the sender once when a message keeps failing to reach Bridge, instead
+    # of retrying silently behind the "消息收到了" receipt.
+    STUCK_AFTER_FAILURES = 3
+    STUCK_AFTER_SECONDS = 30
+
+    @staticmethod
+    def submit_error_text(exc):
+        if isinstance(exc, HTTPError):
+            return 'Bridge 返回 HTTP %s' % exc.code
+        text = str(exc).strip() or type(exc).__name__
+        return text.splitlines()[0][:200]
+
+    def report_submit_failure(self, item, exc):
+        row = self.inbox.record_submit_failure(item['message_id'], self.submit_error_text(exc))
+        if not row or row.get('submit_notice_id'):
+            return
+        if (row.get('submit_failures') or 0) < self.STUCK_AFTER_FAILURES:
+            return
+        if time.time() - (row.get('submit_first_failed') or time.time()) < self.STUCK_AFTER_SECONDS:
+            return
+        body = ('这条消息没能交给助手处理（原因：' + row['submit_error'] + '）。'
+                '我会继续自动重试，恢复后照常回复；也可以在 Bridge 面板「任务」页的“卡住的消息”里查看或取消。')
+        try:
+            if row.get('chat_type') == 'group':
+                outbound = self.sender.send_group(row['chat_id'], 'stuck:' + item['message_id'], body)
+            else:
+                outbound = self.sender.reply(item['message_id'], 'stuck', body)
+            self.inbox.mark_submit_notice(item['message_id'], outbound or 'sent')
+        except Exception:
+            LOG.warning('Could not send stuck notice message_id=%s', item['message_id'])
+
     def accept_with_ack(self, item):
         item['ack']=True
         accepted=self.inbox.accept(item)
@@ -476,11 +547,7 @@ class FeishuAdapter:
     BOT_STREAK_LIMIT = 12  # same real safeguard as group_mentions.MAX_HOPS
     BOT_STREAK_WINDOW = 6 * 3600
 
-    def bot_streaks(self, chat_id, since_ms):
-        """Consecutive bot messages in the group ending at each message, reset by any person.
-
-        Results are delivered with an @ to the requester, so two bots that answer each
-        other would otherwise loop forever. Returns {message_id: streak}."""
+    def bot_message_history(self, chat_id, since_ms):
         items, token = [], None
         for _ in range(5):
             response = self.sender.list_group_messages(chat_id, max(0, since_ms // 1000 - self.BOT_STREAK_WINDOW), token)
@@ -491,35 +558,79 @@ class FeishuAdapter:
             token = getattr(data, 'page_token', None)
             if not getattr(data, 'has_more', False) or not token:
                 break
-        streaks, run = {}, 0
-        seen = set()
-        for message in sorted(items, key=lambda m: (int(m.create_time), str(m.message_id))):
-            if message.message_id in seen:
-                continue
-            seen.add(message.message_id)
-            kind = getattr(getattr(message, 'sender', None), 'sender_type', None)
-            if kind == 'user':
-                run = 0
-            elif kind == 'app':
-                run += 1
-            streaks[message.message_id] = run
-        return streaks
+        unique = {message.message_id: message for message in items}
+        return sorted(unique.values(), key=lambda m: (int(m.create_time), str(m.message_id)))
 
-    def bot_streak_exceeded(self, chat_id, message_id):
-        """True when this bot message continues a bot-only run longer than the limit."""
+    def bot_mention_run(self, history, message_id, sender_id):
+        """Count direction changes between this receiver and the requesting bot."""
+        receiver_ids = {self.config.get('app_id'), self.config.get('bot_open_id')} - {None}
+        peer_ids = {sender_id}
+        for message in history:
+            sender = getattr(message, 'sender', None)
+            if (getattr(sender, 'sender_type', None) == 'app'
+                    and sender_id in (getattr(sender, 'id', None), getattr(sender, 'open_bot_id', None))):
+                peer_ids.update(ident for ident in (getattr(sender, 'id', None),
+                                                    getattr(sender, 'open_bot_id', None)) if ident)
+        if peer_ids == {sender_id} and sender_id.startswith('cli_'):
+            peer_ids.add(self.bot_open_id_for(sender_id))
+        peer_ids.discard(None)
+
+        run = 0
+        last_direction = None
+        for message in history:
+            sender = getattr(message, 'sender', None)
+            kind = getattr(sender, 'sender_type', None)
+            if message.message_id == message_id:
+                break
+            if kind == 'user':
+                run, last_direction = 0, None
+            if kind != 'app':
+                continue
+            author_ids = {getattr(sender, 'id', None), getattr(sender, 'open_bot_id', None)}
+            targets = {getattr(mention, 'id', None) for mention in (getattr(message, 'mentions', None) or [])}
+            if author_ids & peer_ids and targets & receiver_ids:
+                direction = 'incoming'
+            elif author_ids & receiver_ids and targets & peer_ids:
+                direction = 'outgoing'
+            else:
+                continue
+            if direction != last_direction:
+                run += 1
+                last_direction = direction
+        # The input has already been verified as an explicit incoming @.
+        return run + (last_direction != 'incoming')
+
+    def recorded_bot_mention(self, chat_id, message_id):
+        """Bridge-tracked sends already enforce the limit on each chain."""
+        if self.mention_ledger is None:
+            return False
+        try:
+            uri = self.mention_ledger.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+                row = db.execute(
+                    """SELECT ancestry FROM assistant_group_mentions
+                       WHERE chat_id=? AND outbound_id=? AND state='sent'""",
+                    (chat_id, message_id),
+                ).fetchone()
+            ancestry = json.loads(row[0]) if row else None
+            return isinstance(ancestry, list) and 0 < len(ancestry) < self.BOT_STREAK_LIMIT
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            return False
+
+    def bot_streak_exceeded(self, chat_id, message_id, sender_id, history=None):
+        """Stop repeated reciprocal @s within a bot pair."""
         if not hasattr(self.sender, 'list_group_messages'):
             return False
         try:
-            streaks = self.bot_streaks(chat_id, int(time.time() * 1000))
+            recent = (history() if history is not None
+                      else self.bot_message_history(chat_id, int(time.time() * 1000)))
         except Exception:
-            LOG.warning('Could not read bot streak for chat=%s', chat_id[-6:])
+            LOG.warning('Could not read bot mention history for chat=%s', chat_id[-6:])
             return False
-        # A just-sent message may not be listed yet: it extends the latest run.
-        streak = streaks.get(message_id)
-        if streak is None:
-            streak = (list(streaks.values())[-1] if streaks else 0) + 1
+        streak = self.bot_mention_run(recent, message_id, sender_id)
         if streak > self.BOT_STREAK_LIMIT:
-            LOG.warning('Bot ping-pong stopped chat=%s message_id=%s streak=%s', chat_id[-6:], message_id, streak)
+            LOG.warning('Bot ping-pong stopped chat=%s message_id=%s peer=%s pair_streak=%s',
+                        chat_id[-6:], message_id, sender_id, streak)
             return True
         return False
 
@@ -537,9 +648,12 @@ class FeishuAdapter:
             group = (self.config.get('group_configs') or {}).get(chat_id, {})
             if not group.get('enabled', True):
                 continue
+            if time.monotonic() < self.bot_poll_backoff.get(chat_id, (0, 0))[0]:
+                continue
             cursor=self.inbox.bot_message_cursor(chat_id)
             if cursor is None:
                 continue
+            start_cursor = self.bot_poll_start_cursors.setdefault(chat_id, cursor)
             try:
                 items=[];page_token=None;complete=False
                 for _ in range(20):
@@ -555,10 +669,25 @@ class FeishuAdapter:
                     if not page_token:
                         break
                 if not complete:
-                    LOG.warning('Bot message history is incomplete for chat=%s; cursor retained',chat_id[-6:])
-                    continue
+                    # 2026-12-03: retaining the cursor here was a livelock. Once a group
+                    # had more than 20 pages since the cursor, every poll re-read the same
+                    # newest pages and never advanced (cursor stuck since 11-12, warning
+                    # every 20 s). Skip the stale backlog instead: only @s from the last
+                    # 15 minutes are still handled, and the cursor jumps to the newest item.
+                    if not items:
+                        LOG.warning('Bot message history is incomplete for chat=%s; cursor retained',chat_id[-6:])
+                        continue
+                    recent_ms = int(time.time() * 1000) - 15 * 60 * 1000
+                    newest_ms = max(int(m.create_time) for m in items)
+                    LOG.warning('Bot message history backlog for chat=%s exceeds %s messages; '
+                                'skipping @s older than 15 minutes', chat_id[-6:], len(items))
+                    items = [m for m in items if int(m.create_time) >= recent_ms]
+                    self.inbox.advance_bot_message_cursor(chat_id, newest_ms)
+                history = cache(lambda: self.bot_message_history(chat_id, int(time.time() * 1000)))
                 for message in sorted(items,key=lambda m:(int(m.create_time),str(m.message_id))):
-                    if int(message.create_time)<cursor:
+                    created_ms = int(message.create_time)
+                    # The previous worker may have rejected this boundary item.
+                    if created_ms < cursor or created_ms == start_cursor:
                         continue
                     sender=getattr(message,'sender',None)
                     sender_id=getattr(sender,'id',None)
@@ -576,11 +705,27 @@ class FeishuAdapter:
                                    'root_id':getattr(message,'root_id',None),
                                    'mentions':[{'id':{'open_id':m.id},'key':m.key,'name':m.name}
                                                for m in mentions]},
-                    }})
+                    }}, allow_recorded_mention=created_ms > cursor, bot_history=history)
                 if items:
                     self.inbox.advance_bot_message_cursor(chat_id,max(int(m.create_time) for m in items))
-            except Exception:
-                LOG.exception('Could not check bot messages for chat=%s',chat_id[-6:])
+            except Exception as exc:
+                # 230027: app lacks im:message.group_msg; 230002: bot not in chat.
+                # Both persist until someone fixes Feishu settings, so back off for
+                # 10 minutes and log one line per hour instead of a traceback every 20s.
+                code = str(exc).rsplit('code=', 1)[-1] if 'history code=' in str(exc) else ''
+                if code in ('230027', '230002'):
+                    now = time.monotonic()
+                    last = self.bot_poll_backoff.get(chat_id, (0, -3600))[1]
+                    if now - last >= 3600:
+                        LOG.warning('Cannot read bot @ messages for chat=%s: Feishu code=%s (%s); retry every 10 min',
+                                    chat_id[-6:], code,
+                                    'missing scope im:message.group_msg' if code == '230027' else 'bot not in chat')
+                        last = now
+                    self.bot_poll_backoff[chat_id] = (now + 600, last)
+                else:
+                    LOG.exception('Could not check bot messages for chat=%s',chat_id[-6:])
+            else:
+                self.bot_poll_backoff.pop(chat_id, None)
 
     def quoted_task_context(self, parent, group=None):
         """Context for a member who quotes another member's task: the earlier
@@ -610,6 +755,136 @@ class FeishuAdapter:
                 self.clients[connection_id]=BridgeClient(self.bridge.base_url,connection['api_key'])
         return self.clients[connection_id]
 
+    def handle_card_action(self, payload):
+        """Local patch (2026-12-03): a card button whose callback value carries
+        `bridge_say` counts as the clicking member @-ing this bot with that text.
+        Same group/DM permission checks as a typed message; one request per card
+        message (Inbox dedup), so repeated clicks do not start duplicate work.
+        The raw click (incl. the 30-min card update token) is kept locally under
+        <app>/card-actions/ for the task to read; it never enters the prompt."""
+        if (payload.get('header') or {}).get('app_id') not in (None, self.config.get('app_id')):
+            return None
+        event = payload.get('event') or {}
+        value = (event.get('action') or {}).get('value')
+        say = value.get('bridge_say') if isinstance(value, dict) else None
+        operator = (event.get('operator') or {}).get('open_id')
+        context = event.get('context') or {}
+        message_id, chat_id = context.get('open_message_id'), context.get('open_chat_id')
+        copy = value.get('bridge_copy') if isinstance(value, dict) else None
+        if isinstance(copy, str) and copy.strip() and operator and message_id and chat_id:
+            return self.handle_card_copy(message_id, chat_id, copy, value)
+        if not isinstance(say, str) or not say.strip() or not operator or not message_id or not chat_id:
+            return {'toast': {'type': 'info', 'content': '这个按钮暂时不能处理。'}}
+        say = say.strip()[:1500]
+        if self.config_path:
+            try:
+                folder = Path(self.config_path).parent / 'card-actions'
+                folder.mkdir(exist_ok=True)
+                record = {'message_id': message_id, 'chat_id': chat_id, 'operator_open_id': operator,
+                          'value': value, 'token': event.get('token'), 'received_at': time.time(),
+                          'event_id': (payload.get('header') or {}).get('event_id')}
+                (folder / (re.sub(r'[^A-Za-z0-9_-]', '_', message_id) + '.json')).write_text(
+                    json.dumps(record, ensure_ascii=False), encoding='utf-8')
+            except OSError:
+                LOG.warning('Could not record card action message_id=%s', message_id)
+        group = chat_id in self.config.get('allowed_chat_ids', [])
+        if not group:
+            # Card callbacks carry no chat type. Only a chat already seen here as a
+            # private chat counts as p2p; an unbound group must never pass as a DM.
+            try:
+                with self.inbox.db() as db:
+                    known_p2p = db.execute("SELECT 1 FROM inbound WHERE chat_id=? AND chat_type='p2p' LIMIT 1",
+                                           (chat_id,)).fetchone()
+            except Exception:
+                known_p2p = None
+            if not known_p2p:
+                return {'toast': {'type': 'info', 'content': '这个会话还没有绑定本助手，按钮暂时不能处理。'}}
+        message = {'message_id': message_id, 'chat_id': chat_id, 'chat_type': 'group' if group else 'p2p',
+                   'message_type': 'text', 'create_time': str(int(time.time() * 1000))}
+        if group:
+            message['content'] = json.dumps({'text': '@_user_1 ' + say}, ensure_ascii=False)
+            message['mentions'] = [{'key': '@_user_1', 'id': {'open_id': self.config.get('bot_open_id')},
+                                    'name': self.config.get('bot_name') or ''}]
+        else:
+            message['content'] = json.dumps({'text': say}, ensure_ascii=False)
+        try:
+            accepted = self.handle_event({'header': {'app_id': self.config.get('app_id')}, 'event': {
+                'sender': {'sender_type': 'user', 'sender_id': {'open_id': operator}}, 'message': message}})
+        except Exception:
+            LOG.exception('Card action could not be queued message_id=%s', message_id)
+            return {'toast': {'type': 'error', 'content': '没能提交，请稍后再点一次。'}}
+        LOG.info('Card action message_id=%s accepted=%s', message_id, bool(accepted))
+        if accepted:
+            return {'toast': {'type': 'success', 'content': str(value.get('bridge_toast') or '已收到，正在处理')[:60]}}
+        return {'toast': {'type': 'info', 'content': '这张卡片已经处理过或正在处理。'}}
+
+    def card_chat_bound(self, chat_id):
+        if chat_id in self.config.get('allowed_chat_ids', []):
+            return True
+        try:
+            with self.inbox.db() as db:
+                return bool(db.execute("SELECT 1 FROM inbound WHERE chat_id=? AND chat_type='p2p' LIMIT 1",
+                                       (chat_id,)).fetchone())
+        except Exception:
+            return False
+
+    def handle_card_copy(self, message_id, chat_id, text, value):
+        """Local patch (2026-12-03): a card button whose callback value carries
+        `bridge_copy` replies to that card once with exactly that plain text, so the
+        member can long-press / right-click to copy it. No agent task, no receipt.
+        Feishu cards cannot write to the clipboard, so this is the closest one-tap path."""
+        if not self.card_chat_bound(chat_id):
+            return {'toast': {'type': 'info', 'content': '这个会话还没有绑定本助手，按钮暂时不能处理。'}}
+        text = text.strip()[:6000]
+        done_toast = str(value.get('bridge_copy_toast') or '正文已发在卡片下方，长按或右键即可复制')[:60]
+        marker = None
+        if self.config_path:
+            folder = Path(self.config_path).parent / 'card-actions'
+            try:
+                folder.mkdir(exist_ok=True)
+                marker = folder / ('copy_' + re.sub(r'[^A-Za-z0-9_-]', '_', message_id) + '.json')
+                with open(marker, 'x', encoding='utf-8') as fh:
+                    json.dump({'message_id': message_id, 'chat_id': chat_id, 'chars': len(text),
+                               'received_at': time.time(), 'state': 'sending'}, fh, ensure_ascii=False)
+            except FileExistsError:
+                return {'toast': {'type': 'info', 'content': '正文已经发在这张卡片下方了。'}}
+            except OSError:
+                marker = None
+        outcome = {}
+
+        def send():
+            try:
+                lark = self.sender.lark
+                stable = str(uuid.uuid5(uuid.NAMESPACE_URL, 'codex-bridge-v2:copy:' + message_id))
+                req = (lark.im.v1.ReplyMessageRequest.builder().message_id(message_id)
+                       .request_body(lark.im.v1.ReplyMessageRequestBody.builder().msg_type('text')
+                                     .content(json.dumps({'text': text}, ensure_ascii=False)).uuid(stable).build())
+                       .build())
+                response = self.sender.client.im.v1.message.reply(req)
+                if not response.success():
+                    raise RuntimeError('Feishu copy reply failed: code=' + str(response.code))
+                outcome['id'] = getattr(response.data, 'message_id', None)
+                if marker:
+                    marker.write_text(json.dumps({'message_id': message_id, 'chat_id': chat_id, 'chars': len(text),
+                                                  'reply_id': outcome['id'], 'sent_at': time.time(),
+                                                  'state': 'sent'}, ensure_ascii=False), encoding='utf-8')
+            except Exception as exc:
+                outcome['error'] = exc
+                LOG.warning('Card copy reply failed message_id=%s: %s', message_id, exc)
+                if marker:
+                    try:
+                        marker.unlink()
+                    except OSError:
+                        pass
+
+        worker = threading.Thread(target=send, daemon=True)
+        worker.start()
+        worker.join(2.5)   # Feishu waits about 3 s for the callback answer
+        LOG.info('Card copy message_id=%s chars=%s sent=%s', message_id, len(text), bool(outcome.get('id')))
+        if 'error' in outcome:
+            return {'toast': {'type': 'error', 'content': '正文没发出去，请再点一次。'}}
+        return {'toast': {'type': 'success', 'content': done_toast}}
+
     def handle_group_added(self,payload):
         if (payload.get('header') or {}).get('app_id') not in (None,self.config.get('app_id')):return False
         event=payload.get('event') or {};operator=event.get('operator_id') or {}
@@ -626,7 +901,7 @@ class FeishuAdapter:
             return True
         return False
 
-    def handle_event(self, payload, *, retry_topic=False):
+    def handle_event(self, payload, *, retry_topic=False, allow_recorded_mention=True, bot_history=None):
         if (payload.get('header') or {}).get('app_id') not in (None, self.config.get('app_id')):
             return False
         event = payload.get("event") or {}
@@ -654,10 +929,11 @@ class FeishuAdapter:
                     or not any((m.get('id') or {}).get('open_id')==self.config.get('bot_open_id')
                                for m in message.get('mentions') or [])):
                 return False
-            # Results @ the requester, so two bots answering each other would loop
-            # forever. A person speaking in the group resets the run.
-            if not self.inbox.linked_source(message_id) and self.bot_streak_exceeded(chat_id, message_id):
-                return False
+            if not self.inbox.linked_source(message_id):
+                # Native sends have their own ancestry limit.
+                recorded = allow_recorded_mention and self.recorded_bot_mention(chat_id, message_id)
+                if not recorded and self.bot_streak_exceeded(chat_id, message_id, sender_id, bot_history):
+                    return False
             message = {**message, 'parent_id': None, 'root_id': None}
         # Consent is private-only and must be rejected before group activation or
         # topic resolution can defer it as ordinary work.
@@ -847,6 +1123,8 @@ class FeishuAdapter:
             saved_rules = applied_rule(self.current_config(), chat_id if chat_type == 'group' else None)
             route['saved_rules_digest'] = hashlib.sha256(saved_rules.encode()).hexdigest()
             template += autonomy_principles()
+            from assistant_skills import prompt_block as skills_block, state_dir as skills_state
+            template += skills_block(self.current_config(), skills_state(self.config_path))
             template += saved_rules
             policy = template
             template += delivery_context(self.config, chat_type, chat_id, sender_id)
@@ -868,8 +1146,9 @@ class FeishuAdapter:
                     if rule_tool:
                         route['semantic_rule_update'] = True
                         template += rule_tool
-                template += schedule_instruction(self.config, None, message_id, sender_id,
-                                                 body, has_media=media_info is not None, bridge_url=bridge_url)
+                template += schedule_instruction(self.config, self.config_path, message_id, sender_id,
+                                                 body, has_media=media_info is not None, bridge_url=bridge_url,
+                                                 chat_type=chat_type)
             if chat_type == 'group':
                 addressed = [{'key': str(m.get('key') or '')[:80], 'name': str(m.get('name') or '')[:120],
                               'open_id': str((m.get('id') or {}).get('open_id') or '')[:80]}
@@ -1007,6 +1286,16 @@ class FeishuAdapter:
                 self.inbox.put_state('policy-thread:' + thread_id, decision)
         return compact if decision.get('compact') and compact else full
 
+    @staticmethod
+    def _task_or_none(client, task_id):
+        """The Bridge task, or None when it no longer exists (e.g. cleaned up)."""
+        try:
+            return client.task(task_id)
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
     def compact_candidate(self, item, prepared):
         """Compact twin of the prepared prompt, or None when it cannot be derived."""
         compact = json.loads(item.get('route_json') or '{}').get('compact_prompt')
@@ -1019,7 +1308,7 @@ class FeishuAdapter:
         """Freeze intake retries, and repair context split by pre-fix receivers."""
         cached=self.inbox.private_submission(item['message_id'])
         if cached:return cached
-        previous=client.task(parent['task_id']) if parent and parent.get('task_id') else None
+        previous=self._task_or_none(client,parent['task_id']) if parent and parent.get('task_id') else None
         changed_backend=bool(previous and previous.get('execution_backend','codex') !=
                              (client.backend() if hasattr(client,'backend') else 'codex'))
         repair = bool(previous and (changed_backend or not json.loads(parent.get('route_json') or '{}').get('private_conversation_v1') or not previous.get('thread_id')))
@@ -1038,7 +1327,8 @@ class FeishuAdapter:
                 if is_parent and previous.get('thread_id') and not changed_backend:break
                 if not row.get('task_id'):continue
                 if json.loads(row.get('route_json') or '{}').get('new_conversation'):entries=[]
-                old=client.task(row['task_id'])
+                old=self._task_or_none(client,row['task_id'])
+                if old is None:continue  # task was cleaned up; nothing to carry over
                 media=self.media.record(row['message_id'])
                 entries.append({'user':row['text'],'assistant':old.get('result'),
                     'status':old.get('status'),'attachments':json.loads(media['manifest']) if media and media.get('manifest') else []})
@@ -1229,6 +1519,12 @@ class FeishuAdapter:
                             'schedule:'+item['message_id']+':'+status, body)
                 else:outbound_id = self.sender.reply(item['message_id'], status, body)
                 self.inbox.mark_notified(item['message_id'], status, outbound_id)
+            except ReplyTargetGone:
+                # The user recalled the original message: a reply can never succeed,
+                # and retrying every loop filled logs for weeks. Stop for this status.
+                LOG.warning('Original message recalled; result not delivered message_id=%s status=%s',
+                            item['message_id'], status)
+                self.inbox.mark_notified(item['message_id'], status, None)
             except Exception:
                 LOG.exception('Could not notify Feishu message_id=%s', item['message_id'])
 
@@ -1263,7 +1559,7 @@ class FeishuAdapter:
                             media=self.media.record(latest['message_id'])
                             if not media or media['state']!='failed':continue
                         else:
-                            prior = client.task(latest['task_id'])
+                            prior = self._task_or_none(client, latest['task_id']) or {}
                             if (prior.get('error_code') == 'delivery_uncertain'
                                     and prior.get('status') == '需要你处理'
                                     and item['text'].strip().rstrip('。！!') in ('确认','确定','继续','重试','恢复')
@@ -1285,8 +1581,14 @@ class FeishuAdapter:
                     parent_task=parent.get('task_id') if parent else None
                 topic=client.topic(route['topic_id']) if route.get('topic_id') and not independent_bot else None
                 if topic:parent_task=topic['task_id']
+                parent_info = self._task_or_none(client, parent_task) if parent_task else None
+                if parent_task and parent_info is None:
+                    # Local patch: the earlier task was cleaned up (old tasks are deleted from the
+                    # panel). Handle this reply as a new task instead of retrying forever.
+                    LOG.info('earlier task gone; new task for message_id=%s', item['message_id'])
+                    parent, parent_task, topic = None, None, None
                 # Serialize follow-ups on the same task, while other tasks can run.
-                if parent_task and client.task(parent_task).get('status') in ('执行中', '等待 Codex', '需要你处理'):
+                if parent_info and parent_info.get('status') in ('执行中', '等待 Codex', '需要你处理'):
                     continue
                 prompt=self.media.prepare(item)
                 if prompt is None:continue
@@ -1321,6 +1623,19 @@ class FeishuAdapter:
                     extra += ('\n[Bridge 本轮偏好边界] 仅本条当前偏好有效，旧轮次偏好与入口不再适用；'
                               '本条明确要求优先。群中历史发言人的个人偏好不适用于当前人或公共交付。')
                 extra += cached_preferences['context']
+                # Local patch: the requester's own auto-organized memory with this assistant.
+                cached_memory = self.inbox.private_submission('memory:' + item['message_id'])
+                if cached_memory is None:
+                    try:
+                        from personal_memory import context as memory_context
+                        memory = memory_context(self.config, self.inbox, item,
+                                                getattr(client, 'base_url', 'http://127.0.0.1:8797'))
+                    except Exception:
+                        LOG.warning('Personal memory context unavailable message_id=%s', item['message_id'])
+                        memory = ''
+                    cached_memory = self.inbox.private_submission('memory:' + item['message_id'],
+                                                                 {'context': memory})
+                extra += cached_memory['context']
                 prompt += extra
                 if compact is not None:
                     compact += extra
@@ -1332,7 +1647,7 @@ class FeishuAdapter:
                     # limit even when intake itself fit. Freeze retries as for DMs.
                     frozen = self.inbox.private_submission('group:' + item['message_id'])
                     if frozen is None:
-                        thread_id = (client.task(parent_task).get('thread_id')
+                        thread_id = ((self._task_or_none(client, parent_task) or {}).get('thread_id')
                                      if parent_task and not topic else None)
                         prompt = self.policy_prompt(item, thread_id, parent if thread_id else None,
                                                     prompt, compact if thread_id else None)
@@ -1343,8 +1658,9 @@ class FeishuAdapter:
                               else client.submit(frozen['message'], request_id, parent_task))
                 self.inbox.mark_submitted(item['message_id'], result['task_id'])
                 LOG.info('Feishu message queued message_id=%s task_id=%s', item['message_id'], result['task_id'])
-            except Exception:
+            except Exception as exc:
                 LOG.exception('Could not submit Feishu message_id=%s', item['message_id'])
+                self.report_submit_failure(item, exc)
 
 
 def main():
@@ -1373,6 +1689,7 @@ def main():
         BridgeClient(args.bridge_url, config["connection_key"]),
         FeishuSender(config["app_id"], config["app_secret"]),
         config_path=args.config,
+        mention_ledger=data_root / "bridge.sqlite3",
     )
     def pump():
         while True:
@@ -1399,10 +1716,22 @@ def main():
         try:adapter.handle_group_added(json.loads(lark.JSON.marshal(data)))
         except Exception:LOG.exception('Could not configure group after bot invitation')
 
-    handler = (lark.EventDispatcherHandler.builder("", "")
+    def on_card_action(data):
+        # Local patch: interactive card buttons (card.action.trigger over the same long connection).
+        from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
+        try:
+            result = adapter.handle_card_action(json.loads(lark.JSON.marshal(data)))
+        except Exception:
+            LOG.exception('Card action failed')
+            result = {'toast': {'type': 'error', 'content': '处理失败，请稍后再试。'}}
+        return P2CardActionTriggerResponse(result or {})
+
+    builder = (lark.EventDispatcherHandler.builder("", "")
                .register_p2_im_message_receive_v1(on_message)
-               .register_p2_im_chat_member_bot_added_v1(on_group_added)
-               .build())
+               .register_p2_im_chat_member_bot_added_v1(on_group_added))
+    if hasattr(builder, 'register_p2_card_action_trigger'):
+        builder = builder.register_p2_card_action_trigger(on_card_action)
+    handler = builder.build()
     LOG.info("Starting Feishu long connection for app_id=%s", config["app_id"])
     lark.ws.Client(config["app_id"], config["app_secret"], event_handler=handler).start()
 

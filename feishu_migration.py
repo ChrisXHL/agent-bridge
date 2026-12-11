@@ -14,6 +14,8 @@ from assistant_rules import rules_text
 from assistant_prompt import business_template, is_shared, sync_shared
 from feishu_groups import application_paths, atomic_write, group_routes
 from feishu_settings import CONFIG_LOCK, load, validate_prompt_template
+from assistant_skills import pack, unpack, validate_packed
+from pathlib import Path
 
 
 def _key(password, salt):
@@ -69,6 +71,7 @@ def export_bundle(settings, data):
                 'project_path': project['path'], 'backend': connection['execution_backend'],
                 'groups': groups,
                 **({'prompt_policy_version': 1} if is_shared(cfg) else {}),
+                **({'skills': skills} if (skills := pack(cfg, Path(settings.store.db_path).parent)) else {}),
             })
     return {'bundle': {'format': 'codex-bridge-feishu-migration', 'version': 2, 'apps': records},
             'count': len(records), 'warnings': warnings}
@@ -115,9 +118,10 @@ def import_bundle(settings, data):
                     any(not isinstance(x, str) or not x.startswith('ou_') for x in app['allowed_open_ids']) or
                     not isinstance(app.get('project_path'), str) or
                     not isinstance(app.get('groups'), list) or len(app['groups']) > 100 or
-                    app.get('backend') not in ('codex', 'claude')):
+                    app.get('backend') not in ('codex', 'claude', 'gemini')):
                 raise BridgeError(400, 'invalid_bundle', '迁移包内容无效')
             validate_prompt_template(app.get('prompt_template'))
+            validate_packed(app.get('skills', []))
             if (not isinstance(app.get('self_update_rule', ''), str) 
                     or not isinstance(app.get('self_update_owner_open_id', ''), str)
                     or (app.get('self_update_owner_open_id') and
@@ -125,7 +129,7 @@ def import_bundle(settings, data):
                 raise BridgeError(400, 'invalid_bundle', '助手更新规则无效')
             seen_chats = set()
             for group in app['groups']:
-                if (not isinstance(group, dict) or group.get('backend') not in ('codex', 'claude') or
+                if (not isinstance(group, dict) or group.get('backend') not in ('codex', 'claude', 'gemini') or
                         not re.fullmatch(r'oc_[A-Za-z0-9_-]{1,125}', group.get('chat_id') or '') or
                         group['chat_id'] in seen_chats or
                         not isinstance(group.get('name'), str) or not 1 <= len(group['name']) <= 60 or
@@ -149,6 +153,8 @@ def import_bundle(settings, data):
             _, path, _ = settings.resolve(ref)
             cfg = load(path)
             cfg['self_update_rule'] = app.get('self_update_rule', '')
+            if app.get('skills'):
+                cfg['skills'] = unpack(app['skills'], Path(settings.store.db_path).parent)
             if app.get('self_update_owner_open_id'):
                 cfg['auto_group_owner_open_id'] = app['self_update_owner_open_id']
             settings.store.set_execution_backend([cfg['connection_id']], app['backend'])

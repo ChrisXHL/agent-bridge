@@ -114,6 +114,12 @@ class ClaudeFallbackTokenTests(unittest.TestCase):
         self.assertEqual(self.calls(), ["login", "token"])
         t.close()
 
+    def test_oauth_refresh_race_counts_as_auth_error(self):
+        self.assertTrue(claude_auth.is_auth_error(
+            "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh."))
+        self.assertTrue(claude_auth.is_auth_error("Failed to authenticate: OAuth session expired and could not be refreshed"))
+        self.assertFalse(claude_auth.is_auth_error("API Error: 529 overloaded"))
+
     def test_auth_failure_without_token_fails_normally(self):
         (self.dir / "login_bad").write_text("1")
         t = ClaudeTransport(self.dir, claude_bin=str(self.bin)); t.mcp_servers = {"x"}; t.mcp_checked_at = time.time()

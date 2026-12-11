@@ -101,7 +101,12 @@ class GroupMentionTests(scheduled_fixtures.ScheduledCollaborationTests):
         self.assertIn('<at user_id="ou_mention_', self.sent[-1]['body'])
         member_sender = Sender(self.configs[self.source['id']]['app_id'], self.sent)
         member_sender.list_chat_members = lambda chat: [{'open_id': 'ou_human_1', 'name': '张三'}]
+        member_sender.list_chat_bots = lambda chat: [{'open_id': 'ou_momo_bot', 'name': 'momo', 'bot': True}]
         with patch.object(self.c.topics, 'sender_factory', return_value=member_sender):
+            out = self.c.mentions.send(session, {'request_id': 'open-mention-bot', 'names': ['momo'],
+                'text': '请转发到编辑部'})
+            self.assertEqual(out['state'], 'sent')
+            self.assertIn('<at user_id="ou_momo_bot">momo</at>', self.sent[-1]['body'])
             out = self.c.mentions.send(session, {'request_id': 'open-mention-002', 'names': ['张三'],
                 'open_ids': ['ou_external_bot'], 'all': True, 'text': '请大家看一下'})
             self.assertEqual(out['state'], 'sent')

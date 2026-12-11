@@ -38,6 +38,9 @@ class FakeBridge:
         return {"task_id": new_id, "duplicate": False}
 
     def task(self, task_id):
+        if task_id not in self.tasks:  # like the real Bridge API for a deleted task
+            from urllib.error import HTTPError
+            raise HTTPError("/v1/tasks/" + task_id, 404, "Not Found", None, None)
         return {"task_id": task_id, **self.tasks[task_id]}
 
 
@@ -363,6 +366,70 @@ class FeishuBridgeTests(unittest.TestCase):
         self.assertNotIn('群业务规则', prompt)
         self.assertIn('助手规则未变', prompt)
         self.assertIn('检查项目', prompt)
+
+    def test_group_reply_to_a_deleted_task_starts_a_new_task(self):
+        self.adapter.handle_event(self.group_event('om_old'))
+        self.adapter.pump_once()
+        old = self.inbox.linked_source('om_old')['task_id']
+        del self.bridge.tasks[old]  # cleaned up from the panel
+        self.adapter.handle_event(self.group_event('om_reply', parent='om_old'))
+        self.adapter.pump_once()
+        reply = self.inbox.linked_source('om_reply')
+        self.assertIsNotNone(reply['task_id'])
+        self.assertEqual(len(self.bridge.submissions), 2)  # submitted, not stuck retrying
+        self.assertIsNone(self.bridge.submissions[-1][1])  # as a new task, not onto the deleted one
+
+    def test_private_reply_to_a_deleted_task_starts_a_new_task(self):
+        self.adapter.handle_event(event())
+        self.adapter.pump_once()
+        old = self.inbox.linked_source('om_first')['task_id']
+        del self.bridge.tasks[old]
+        self.adapter.handle_event(event('om_followup', text='补充要求', parent='om_first'))
+        self.adapter.pump_once()
+        followup = self.inbox.linked_source('om_followup')
+        self.assertIsNotNone(followup['task_id'])
+        self.assertEqual(len(self.bridge.submissions), 2)
+        self.assertIsNone(self.bridge.continuations[-1])  # no continuation of the deleted task
+
+    def test_private_followup_with_an_older_deleted_task_in_history(self):
+        # Old history rows may point at cleaned-up tasks; the repair step skips them.
+        self.adapter.handle_event(event())
+        self.adapter.pump_once()
+        self.bridge.tasks[self.inbox.linked_source('om_first')['task_id']].update(status='已完成', thread_id='t1')
+        self.adapter.handle_event(event('om_second', text='第二条', parent='om_first'))
+        self.adapter.pump_once()
+        first = self.inbox.linked_source('om_first')['task_id']
+        second = self.inbox.linked_source('om_second')['task_id']
+        del self.bridge.tasks[first]
+        self.bridge.tasks[second].update(status='已完成', thread_id=None)  # forces the history repair path
+        before = len(self.bridge.submissions)
+        self.adapter.handle_event(event('om_third', text='第三条', parent='om_second'))
+        self.adapter.pump_once()
+        self.assertEqual(len(self.bridge.submissions), before + 1)
+        self.assertIsNotNone(self.inbox.linked_source('om_third')['task_id'])
+
+    def test_message_that_keeps_failing_tells_the_sender_once_then_recovers(self):
+        self.adapter.STUCK_AFTER_SECONDS = 0
+        self.adapter.handle_event(event())
+        for _ in range(5):
+            self.bridge.fail_next = True
+            self.adapter.pump_once()
+        notices = [s for s in self.sender.sent if s[1] == 'stuck']
+        self.assertEqual(len(notices), 1)  # once, not on every retry
+        self.assertIn('没能交给助手处理', notices[0][2])
+        self.assertIn('Bridge temporarily unavailable', notices[0][2])
+        row = self.inbox.linked_source('om_first')
+        self.assertEqual(row['submit_failures'], 5)
+        self.adapter.pump_once()  # Bridge is back: the same message is submitted
+        self.assertIsNotNone(self.inbox.linked_source('om_first')['task_id'])
+
+    def test_single_failure_stays_quiet(self):
+        self.adapter.STUCK_AFTER_SECONDS = 0
+        self.adapter.handle_event(event())
+        self.bridge.fail_next = True
+        self.adapter.pump_once()
+        self.adapter.pump_once()
+        self.assertFalse([s for s in self.sender.sent if s[1] == 'stuck'])
 
     def test_custom_prompt_is_frozen_when_message_arrives(self):
         self.config["prompt_template"] = "项目规则：先核对事实。\n请求：{{message}}"

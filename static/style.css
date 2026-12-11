@@ -121,11 +121,17 @@
   }
   .section-title h2{margin:0;font-size:13px;color:#555;font-weight:700}
   .section-title span{font-size:11px;color:var(--muted-2)}
+  .task-filter-bar{align-items:center}
+  .task-filter-bar .tabs button span{font-size:11px;color:var(--muted-2);margin-left:2px}
+  .task-filter-bar .tabs button.active span{color:#555}
+  .cli-filter{display:flex;align-items:center;gap:8px;font-size:12px;color:#666}
+  .cli-filter select{border:1px solid var(--line);background:#fff;border-radius:9px;padding:6px 10px;font-size:12px;color:#111}
+  .task-empty{padding:22px;text-align:center;font-size:13px;color:var(--muted)}
   .task-list{
     background:#fff;border:1px solid var(--line);border-radius:14px;overflow:hidden
   }
   .task{
-    display:grid;grid-template-columns:1fr 150px 90px;gap:18px;
+    display:grid;grid-template-columns:1fr 150px 70px;gap:18px;
     padding:17px 18px;border-bottom:1px solid var(--line);cursor:pointer;transition:.15s
   }
   .task:last-child{border-bottom:0}
@@ -135,13 +141,21 @@
   .task-conversation-link{border:0;background:none;color:#1763c6;font:inherit;font-size:11px;font-weight:650;padding:0;text-decoration:none;cursor:pointer}
   .task-conversation-link:hover{text-decoration:underline}
   .task-conversation-link:disabled{color:var(--muted);cursor:not-allowed;text-decoration:none}
+  .task-stop-link{border:0;background:none;color:#c62828;font:inherit;font-size:11px;font-weight:650;padding:0;cursor:pointer}
+  .task-stop-link:hover{text-decoration:underline}
+  .task-stop-link:disabled{color:var(--muted);cursor:not-allowed;text-decoration:none}
   .meta-row{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:11px;color:var(--muted)}
   .source-chip{
     display:inline-flex;align-items:center;gap:6px;padding:3px 7px;background:#f1f0ef;border-radius:999px;color:#555
   }
   .task-source-label{max-width:100%;white-space:normal;overflow-wrap:anywhere;line-height:1.5;border-radius:8px}
   .arrow{color:#aaa}
-  .task-title{font-size:14px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .task-title{font-size:14px;font-weight:650;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+  .who-line{line-height:1.5;color:#555;font-size:12px;overflow-wrap:anywhere}
+  .who-line b{color:#1f1f1f;font-weight:650}
+  .who-line .who.owner{color:#1763c6}
+  .who-line .where{color:var(--muted)}
+  .who-tag{margin-left:6px;padding:1px 6px;border-radius:6px;background:#f1f0ef;color:#666;font-size:10px}
   .task-sub{font-size:12px;color:var(--muted);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .status{
     justify-self:start;align-self:center;display:inline-flex;align-items:center;gap:7px;
@@ -206,6 +220,7 @@
   .drawer-body{padding:22px;overflow:auto}
   #drawerFeedback{margin:0 22px 18px}
   .detail-title{font-size:23px;line-height:1.35;letter-spacing:-.03em;margin:0 0 18px}
+  .detail-request{font-size:16px;line-height:1.55;letter-spacing:0;margin-top:6px;overflow-wrap:anywhere}
   .detail-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:22px}
   .detail-item{padding:11px 12px;background:#f7f7f6;border-radius:10px}
   .detail-item label{display:block;font-size:10px;color:var(--muted);margin-bottom:5px}
@@ -378,11 +393,21 @@
 .account-item{border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:10px;overflow-wrap:anywhere}.account-item:last-child{margin-bottom:0}.account-item-main{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}.account-item strong{font-size:13px;line-height:1.5}.account-item .status{font-size:10px;white-space:nowrap}.account-item p{font-size:11px;color:var(--muted);line-height:1.6;margin:7px 0}.account-item button{margin-top:5px}.account-empty{font-size:12px;color:var(--muted);margin:0;padding:12px 0}
 .account-bot .status.done{background:#eaf3e8;color:#315a2e}.account-bot .status.fail{background:#fceaea;color:#a82121}.account-bot .account-bot-warning{color:#a16207}.account-bot button{margin-top:11px}
 .account-bot-column{padding:18px 20px}
-.account-bot-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.account-bot-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:10px}
 .account-bot-list .account-item{margin:0}
-.account-bot-actions{display:flex;align-items:end;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:12px}
-.account-bot-actions label{font-size:11px;color:var(--muted);display:grid;gap:5px;min-width:175px}
-.account-bot-actions .bot-backend{width:100%;padding:8px 28px 8px 10px;font-size:12px}
+.account-bot-actions{display:flex;flex-direction:column;align-items:stretch;gap:10px;margin-top:12px}
+.account-bot-actions label{font-size:11px;color:var(--muted);display:grid;gap:5px;min-width:0}
+/* Run settings (执行工具 / 模型 / 推理强度) share one row when the card is wide and wrap
+   cell by cell as it narrows; the model gets the most room since its names are longest. */
+.account-bot-actions .bot-run{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;align-items:end}
+.account-bot-actions .bot-run:has(> label:nth-child(3)){grid-template-columns:minmax(104px,1.2fr) minmax(96px,1.25fr) minmax(62px,.7fr)}
+.account-bot-actions .bot-run:has(> label:nth-child(2):last-child){grid-template-columns:minmax(96px,1fr) minmax(110px,1.5fr)}
+.account-bot-actions .bot-backend{width:100%;min-width:0;padding:7px 4px 7px 8px;font-size:12px}
+.account-bot{container-type:inline-size;display:flex;flex-direction:column}
+.account-bot>.account-bot-actions{margin-top:auto;padding-top:12px}
+.account-bot .account-bot-buttons{gap:5px}.account-bot .account-bot-buttons .btn{padding:6px 10px;font-size:12px}
+@container (max-width:279px){.account-bot-actions .bot-run:has(> label:nth-child(3)){grid-template-columns:1fr 1fr}.account-bot-actions .bot-run:has(> label:nth-child(3))>label:nth-child(2){grid-column:1/-1;grid-row:2}}
+@container (max-width:220px){.account-bot-actions .bot-run,.account-bot-actions .bot-run:has(> label:nth-child(3)),.account-bot-actions .bot-run:has(> label:nth-child(2):last-child){grid-template-columns:1fr}.account-bot-actions .bot-run>label{grid-column:auto!important;grid-row:auto!important}}
 .account-bot-actions button{margin:0!important}
 .account-item .bot-folder{margin:6px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .folder-add-link{margin-top:8px}
@@ -505,3 +530,32 @@
 .logo{width:clamp(32px,2.8vw,40px);height:auto;aspect-ratio:1;border-radius:28%;flex:none}
 .logo svg{width:74%;height:74%;display:block}
 .brand-text{font-size:15px}
+
+  .btn.danger{color:#c62828;border-color:#f0b4b4}
+  .btn.danger:hover{background:#fdecec}
+  .task-stop-link.armed,.btn.danger.armed{color:#fff;background:#c62828;border-radius:6px;padding:2px 8px}
+.skills-dialog{width:min(640px,calc(100vw - 32px))}.skills-dialog>p.config-help{margin:0 0 12px}.skills-list{max-height:min(52vh,460px);overflow:auto;margin:10px 0;border:1px solid var(--line);border-radius:12px;padding:4px 12px}.skills-group{border:0;padding:6px 0;margin:0;border-bottom:1px solid var(--line)}.skills-group:last-child{border-bottom:0}.skills-group legend{font-size:12px;color:var(--muted);padding:6px 0 2px}.skill-choice{display:flex;align-items:flex-start;gap:8px;padding:6px 0}.skill-choice span{display:grid;gap:2px}.skill-choice small{color:var(--muted);font-size:12px;line-height:1.45}#skillsFeedback{margin-top:8px}
+
+.stuck-hint { margin: -4px 0 10px; color: var(--muted, #6b7280); font-size: 13px; }
+.task.stuck { border-left: 3px solid #e0a100; }
+
+/* Personal memory (local patch) */
+.pm-box{padding-bottom:6px}
+.pm-msg{margin:0 16px 10px}
+.pm-person{box-shadow:inset 0 1px 0 var(--line)}
+.pm-person summary{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;font-size:13px;cursor:pointer;list-style:none}
+.pm-person summary::-webkit-details-marker{display:none}
+.pm-person summary::before{content:"›";color:var(--muted);transition:transform .15s;margin-right:-4px}
+.pm-person[open] summary::before{transform:rotate(90deg)}
+.pm-person summary span:first-of-type{flex:1;color:#111}
+.pm-meta{font-size:11.5px;color:var(--muted);margin-left:8px;white-space:nowrap}
+.pm-list{list-style:none;margin:0;padding:0 16px 10px}
+.pm-item{display:flex;gap:12px;align-items:flex-start;padding:8px 0;font-size:13px;line-height:1.6}
+.pm-item+.pm-item{box-shadow:inset 0 1px 0 var(--line)}
+.pm-text{flex:1;min-width:0;color:#111;white-space:pre-wrap}
+.pm-text .pm-meta{display:block;margin:2px 0 0}
+.pm-actions{display:flex;gap:12px;flex:none;align-items:center}
+.pm-item.editing{flex-direction:column;align-items:stretch}
+.wx-group textarea.pm-edit{min-height:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px}
+.pm-add-row{padding-top:10px}
+.account-bot-actions>label{max-width:260px}

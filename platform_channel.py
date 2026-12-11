@@ -33,7 +33,8 @@ import time
 import uuid
 from pathlib import Path
 from urllib import error, request
-from assistant_prompt import autonomy_principles
+from assistant_prompt import autonomy_principles, fit_task_message
+from assistant_skills import prompt_block as skills_block
 
 LOG = logging.getLogger("codex_bridge.platform")
 ROOT = Path(__file__).resolve().parent
@@ -241,7 +242,7 @@ class PlatformChannel:
                 "runtime": runtime, "tone": tone, "error": poll["error"], "bound_at": a.get("bound_at"),
                 "project_id": a.get("project_id"), "project_name": project and project["name"],
                 "project_path": project and project["path"], "prompt": a.get("prompt") or "",
-                "execution_backend": conn["execution_backend"] if conn else None,
+                "execution_backend": conn["execution_backend"] if conn else None, "skills": [n for n in (a.get("skills") or []) if isinstance(n, str)],
                 "pair_code": a.get("pair_code") if pairing else None}
 
     def status(self):
@@ -256,7 +257,7 @@ class PlatformChannel:
         a = self.account(aid)
         if not a:
             raise ValueError("这个机器人不存在")
-        if not isinstance(data, dict) or set(data) - {"name", "enabled", "project_id", "prompt", "execution_backend"}:
+        if not isinstance(data, dict) or set(data) - {"name", "enabled", "project_id", "prompt", "execution_backend", "skills"}:
             raise ValueError("设置内容无效")
         kw = {}
         if "name" in data:
@@ -274,8 +275,12 @@ class PlatformChannel:
             kw.update(project_id=data["project_id"], connection_id=None, connection_key=None)
         if "enabled" in data:
             kw["enabled"] = bool(data["enabled"])
+        if "skills" in data:
+            from assistant_skills import account_owner, bound, reset_use, resolve_items
+            kw["skills"] = resolve_items(self.dir, data["skills"])
+            reset_use(self.dir, account_owner(self, aid), [n for n in bound(a) if n not in kw["skills"]])
         backend = data.get("execution_backend") or (self._public(a)["execution_backend"] if "project_id" in kw else None)
-        if backend not in (None, "codex", "claude"):
+        if backend not in (None, "codex", "claude", "gemini"):
             raise ValueError("执行工具无效")
         if kw:
             self.update_account(aid, **kw)
@@ -597,8 +602,8 @@ class PlatformChannel:
             return self._send(row, "好的，已开始新对话。", a)
         self._connection(a["id"])
         a = self.account(a["id"])
-        message = (a.get("prompt") or "{{message}}").replace("{{message}}", row["text"]) + autonomy_principles() + self._rule_instruction(a, row)
-        payload = {"message": message[:12000],
+        message = (a.get("prompt") or "{{message}}").replace("{{message}}", row["text"]) + autonomy_principles() + self._rule_instruction(a, row) + skills_block(a, self.dir)
+        payload = {"message": fit_task_message(message, self.dir / ("platform-%s-requests" % self.ID), row["message_id"]),
                    "request_id": (self.ID[:6] + "-" + re.sub(r"[^\w.:-]", "", row["message_id"]))[-100:],
                    "private": row["chat_type"] != "group"}
         if conv and conv["last_task"] and conv["connection_id"] == a.get("connection_id"):

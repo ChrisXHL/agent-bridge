@@ -1,4 +1,10 @@
-"""Durable, owner-authorized Feishu assistant schedules."""
+"""Durable Feishu assistant schedules.
+
+Private-chat schedules stay creator-only. In a connected group any human member
+may list, create and cancel that group's schedules (user's choice 2026-12-02:
+"群内所有人都能改定时"); rows keep the creator as owner_id so firing and
+delivery checks are unchanged, and record the actual requester in requested_by.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -17,7 +23,7 @@ from codex_http_bridge import BridgeError
 from feishu_groups import group_routes
 from feishu_settings import (DEFAULT_PROMPT_TEMPLATE, validate_prompt_template,
                              compose_prompt, bounded_task_prompt)
-from assistant_prompt import autonomy_principles, business_template, delivery_context, is_shared
+from assistant_prompt import LOCAL_TIMEZONE, autonomy_principles, business_template, delivery_context, is_shared
 from assistant_self_update import applied_rule, owner_for, request_text
 from assistant_source import resolve_source
 from feishu_worker import Inbox
@@ -41,9 +47,11 @@ def capability(config, message_id, sender_id):
 
 
 def instruction(config, config_path, message_id, sender_id, text, has_media=False,
-                bridge_url='http://127.0.0.1:8797'):
-    if (config.get('assistant_manager') or sender_id != owner_for(config, config_path, verified_only=is_shared(config))
-            or has_media or not explicit_request(text)):
+                bridge_url='http://127.0.0.1:8797', chat_type='p2p'):
+    owner = owner_for(config, config_path, verified_only=is_shared(config))
+    if (config.get('assistant_manager') or not owner or has_media or not explicit_request(text)
+            or chat_type not in ('p2p', 'group')
+            or (chat_type == 'p2p' and sender_id != owner)):
         return ''
     token = capability(config, message_id, sender_id)
     if not token:
@@ -51,14 +59,17 @@ def instruction(config, config_path, message_id, sender_id, text, has_media=Fals
     script = Path(__file__).resolve().parent / 'scripts' / 'assistant-schedule.py'
     command = shlex.join(['python3', str(script), '--source-id', message_id, '--token', token,
                           '--bridge-url', bridge_url])
-    return (f'\n\n[Bridge 可信定时入口；仅创建者] 用户要让本助手以后自动做事、查看或取消定时任务时，'
-            f'使用 {command} 操作本助手的定时；不要求用户说“更新助手”。'
-            '创建用 --action create --at YYYY-MM-DDTHH:MM --timezone 用户所在时区 '
+    who = '当前群成员可用' if chat_type == 'group' else '仅创建者'
+    scope = ('群内任何成员都可以查看、新建、取消或修改本群的全部定时（修改=取消旧的再按新要求创建）；'
+             '只能管理本群的定时，看不到私聊或其他群的定时。' if chat_type == 'group' else '')
+    return (f'\n\n[Bridge 可信定时入口；{who}] 用户要让本助手以后自动做事、查看、修改或取消定时任务时，'
+            f'使用 {command} 操作本助手的定时；不要求用户说“更新助手”。' + scope
+            + '创建用 --action create --at YYYY-MM-DDTHH:MM [--timezone 时区] '
             "--repeat once|daily|weekly|interval --task '到点执行的完整任务'；"
             '每隔 N 分钟或小时用 --repeat interval --every-minutes 分钟数，例如每 2 小时用 120。'
             '查看用 --action list；取消用 --action cancel --id 定时编号。'
             '一条消息里要设置多个定时（如多类数据各自错开时间）时，逐个调用 create 全部创建，不要让用户分多条消息发送。'
-            '创建前把时间换算成未来的首次执行时间；用户没说明时区时，先用本机时区。'
+            f'创建前把时间换算成未来的首次执行时间；本机时区是 {LOCAL_TIMEZONE}，用户没明确说其他时区时不要传 --timezone（脚本自动用本机时区），不要自行填 Asia/Shanghai。'
             '--task 只写到点后要做的事，不要把「每天九点」等设置定时的指令放进去。'
             '用户要求发现后转交时，任务中保留下游助手的准确名称和分工；实际协作派发并收取结果，'
             '按来源与版本稳定去重，失败有限重试并保留待处理记录，不能把群里发出消息当成转交完成。'
@@ -80,6 +91,8 @@ def install(db):
         db.execute('ALTER TABLE assistant_schedules ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 0')
     if 'last_message_id' not in {row['name'] for row in db.execute('PRAGMA table_info(assistant_schedules)')}:
         db.execute('ALTER TABLE assistant_schedules ADD COLUMN last_message_id TEXT')
+    if 'requested_by' not in {row['name'] for row in db.execute('PRAGMA table_info(assistant_schedules)')}:
+        db.execute('ALTER TABLE assistant_schedules ADD COLUMN requested_by TEXT')
 
 
 def _next_run(local_at, zone_name, repeat, after, interval_minutes=0):
@@ -112,7 +125,8 @@ def _task_template(config, group, chat_type, chat_id, sender_id):
     group = group if chat_type == 'group' else {}
     fallback = group.get('prompt_template') or config.get('prompt_template', DEFAULT_PROMPT_TEMPLATE)
     base = validate_prompt_template(business_template(config, fallback))
-    return (base + autonomy_principles() + applied_rule(config, chat_id if chat_type == 'group' else None)
+    from assistant_skills import prompt_block as skills_block
+    return (base + autonomy_principles() + skills_block(config) + applied_rule(config, chat_id if chat_type == 'group' else None)
             + delivery_context(config, chat_type, chat_id, sender_id)
             + '\n\n[Bridge 定时触发] 现在执行以上工作并交付结果。定时已由 Bridge 管理，不要再次创建定时。')
 
@@ -129,12 +143,16 @@ def manage(groups, data):
     ref, path, inbox_path, item, config = resolve_source(
         groups, source_id, token, capability, 'schedule_forbidden', '这条消息不能管理助手定时任务')
     route = json.loads(item.get('route_json') or '{}')
+    owner = owner_for(config, path, verified_only=is_shared(config))
     if (not config.get('enabled') or config.get('assistant_archived') or config.get('account_archived')
             or config.get('assistant_manager') or item.get('app_id') != config.get('app_id')
-            or item.get('sender_id') != owner_for(config, path, verified_only=is_shared(config))
+            or not owner or not item.get('sender_id')
+            # Group: any human member; private chat: creator only.
+            or (item.get('chat_type') != 'group' and item.get('sender_id') != owner)
             or route.get('sender_type', 'user') != 'user'
             or route.get('mode') != 'prompt' or not explicit_request(request_text(item, route))):
-        raise BridgeError(403, 'schedule_forbidden', '只有创建者能设置这位助手的定时任务')
+        raise BridgeError(403, 'schedule_forbidden',
+                          '只有创建者（私聊）或已接入群的成员（群内）能设置这位助手的定时任务')
     if item.get('chat_type') == 'group':
         routes = {r['chat_id']: r for r in group_routes(config)}
         if item['chat_id'] not in routes or not routes[item['chat_id']].get('enabled', True):
@@ -149,21 +167,25 @@ def manage(groups, data):
         install(db)
         # Group management cannot expose or affect private/other-group schedules.
         # The verified owner's authorized private chat retains global management.
-        scene_sql = ' AND chat_type=? AND chat_id=?' if item['chat_type'] == 'group' else ''
-        scene_args = ('group', item['chat_id']) if item['chat_type'] == 'group' else ()
+        # Group rows are owned by the creator but shared by every group member,
+        # so group scope filters by chat only; private scope by the creator.
+        if item['chat_type'] == 'group':
+            scope_sql, scope_args = ' AND chat_type=? AND chat_id=?', ('group', item['chat_id'])
+        else:
+            scope_sql, scope_args = ' AND owner_id=?', (owner,)
         if action == 'list':
             rows = db.execute('''SELECT id,task_text,timezone,repeat,interval_minutes,local_at,next_run,state,chat_type,chat_id,last_error
-                FROM assistant_schedules WHERE app_id=? AND owner_id=? AND state IN ('active','error')'''
-                + scene_sql + ' ORDER BY next_run',
-                (config['app_id'], item['sender_id']) + scene_args).fetchall()
+                FROM assistant_schedules WHERE app_id=? AND state IN ('active','error')'''
+                + scope_sql + ' ORDER BY next_run',
+                (config['app_id'],) + scope_args).fetchall()
             return {'schedules': [dict(row) for row in rows]}
         if action == 'cancel':
             ident = data['id']
             if not isinstance(ident, str) or not re.fullmatch(r'sch_[a-f0-9]{20}', ident):
                 raise BridgeError(400, 'invalid_schedule', '定时编号无效')
             changed = db.execute('''UPDATE assistant_schedules SET state='cancelled' WHERE id=? AND app_id=?
-                AND owner_id=? AND state IN ('active','error')''' + scene_sql,
-                (ident, config['app_id'], item['sender_id']) + scene_args).rowcount
+                AND state IN ('active','error')''' + scope_sql,
+                (ident, config['app_id']) + scope_args).rowcount
             if not changed:
                 raise BridgeError(404, 'schedule_not_found', '没有找到这条正在运行的定时任务')
             return {'cancelled': True, 'id': ident}
@@ -203,17 +225,18 @@ def manage(groups, data):
         if next_run is None:
             raise BridgeError(400, 'invalid_time', '首次执行时间必须在未来')
         group = (config.get('group_configs') or {}).get(item['chat_id'], {}) if item['chat_type'] == 'group' else {}
-        template = _task_template(config, group, item['chat_type'], item['chat_id'], item['sender_id'])
+        template = _task_template(config, group, item['chat_type'], item['chat_id'], owner)
         # Validate the business base, then compose trusted context without applying
         # the base's 8000-character limit to generated runtime instructions.
         bounded_task_prompt(compose_prompt(template, task, {'source_message_id': 'sch_' + 'x' * 32,
                             'chat_id': item['chat_id'], 'app_id': config['app_id']}), inbox_path, source_id)
         ident = 'sch_' + uuid.uuid4().hex[:20]
         db.execute('''INSERT INTO assistant_schedules
-            (id,app_id,owner_id,chat_id,chat_type,task_text,timezone,repeat,local_at,next_run,state,source_id,created_at,interval_minutes)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-            (ident, config['app_id'], item['sender_id'], item['chat_id'], item['chat_type'], task.strip(),
-             zone, repeat, at, next_run, 'active', stored_source, time.time(), interval_minutes))
+            (id,app_id,owner_id,chat_id,chat_type,task_text,timezone,repeat,local_at,next_run,state,source_id,created_at,
+             interval_minutes,requested_by)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (ident, config['app_id'], owner, item['chat_id'], item['chat_type'], task.strip(),
+             zone, repeat, at, next_run, 'active', stored_source, time.time(), interval_minutes, item['sender_id']))
         return {'created': True, 'id': ident, 'next_run': next_run, 'local_at': at, 'timezone': zone,
                 'repeat': repeat, 'interval_minutes': interval_minutes, 'chat_type': item['chat_type'],
                 'state': 'active'}

@@ -4,7 +4,7 @@ const savedPage=window.initialBridgePage=sessionStorage.getItem('bridgePage');
 const state = {page:['tasks','feishu','weixin'].includes(savedPage)?savedPage:'tasks', projects:[], connections:[], deletedConnections:[], connectionToRemove:null, connectionChangeBusy:false, feishuConnectionIds:new Set(), feishuConnectionNames:new Set(), feishuCatalogReady:false, feishuCatalogError:'', tasks:[], feishu:null, feishuDirty:false, promptDirty:false, quickDirty:false, newConnection:null, history:false, drawer:null, pending:{setup:false,check:false,pair:false,advanced:false,connection:false,approval:false}};
 const statusClass = s => ({'等待 Codex':'wait','执行中':'run','流程进行中':'run','等待审核':'need','流程受阻':'need','需要你处理':'need','已完成':'done','失败':'fail','已停止':'fail','待验证':'wait','可用':'done','已停用':'fail'})[s] || 'wait';
 const badge = (s,label=s) => `<span class="status ${statusClass(s)}" title="${esc(s)}"><span class="s-dot"></span>${esc(label)}</span>`;
-const backendName = t => t.execution_backend==='claude'?'Claude':'Codex';
+const backendName = t => t.execution_backend==='claude'?'Claude':t.execution_backend==='gemini'?'agy':'Codex';
 const taskBadge = t => { const s=taskStatus(t); return badge(s, statusClass(s)==='run'?backendName(t):s); };
 const timeText = ts => new Date(ts*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
 async function api(path, options={}) {
@@ -20,30 +20,71 @@ function toast(message) { $('toast').textContent=message; $('toast').classList.a
 function feedback(id, message='', tone='info') { const element=$(id); if(element.dataset)delete element.dataset.pollTask; element.textContent=message; element.className='inline-feedback'+(message?' '+tone:' hidden'); }
 function stepState(id, label, tone='') { const element=$(id); element.textContent=label; element.className='step-state'+(tone?' '+tone:''); }
 function switchPage(page) { const extra=window.platformPages||{}; if(!['tasks','connections','feishu','weixin'].includes(page)&&!extra[page]) page='tasks'; state.page=page; sessionStorage.setItem('bridgePage',page); for(const name of ['tasks','connections','feishu','weixin',...Object.keys(extra)]) { $(name+'Page').classList.toggle('hidden',page!==name); $('nav'+name[0].toUpperCase()+name.slice(1)).classList.toggle('active',page===name); } $('pageTitle').textContent=({tasks:'任务',connections:'连接',feishu:'飞书',weixin:'微信'})[page]||extra[page].title; $('pageSubtitle').textContent=({tasks:'查看机器人接到的任务与结果。',connections:'管理外部任务来源和工作目录。',feishu:'按账号管理机器人、群和执行工具。',weixin:'接入微信 ClawBot，在微信里给助手派任务。'})[page]||extra[page].subtitle; $('primaryAction').classList.toggle('hidden',page!=='connections'); $('concurrencyAction').classList.toggle('hidden',page!=='tasks'); $('claudeAuthAction').classList.toggle('hidden',page!=='tasks'); if(page==='feishu') renderFeishu(); if(page==='weixin'&&window.renderWeixin) window.renderWeixin(); if(extra[page]) extra[page].render();  }
-function taskStatus(t){return t.error_code==='assistant_authorization_required'?'等待协作确认':t.error_code==='group_question_pending'?'等待委托助手答复':t.execution_backend==='claude'&&t.status==='等待 Codex'?'等待 Claude Code':t.display_status||t.status;}
+function taskStatus(t){return t.error_code==='assistant_authorization_required'?'等待协作确认':t.error_code==='group_question_pending'?'等待委托助手答复':t.execution_backend==='claude'&&t.status==='等待 Codex'?'等待 Claude Code':t.execution_backend==='gemini'&&t.status==='等待 Codex'?'等待 agy CLI':t.display_status||t.status;}
+function stopAction(t,detail=false){
+ if(t.archived||['已完成','失败','已停止'].includes(t.status))return '';
+ const armed=state.stopConfirm===t.id;
+ return `<button class="${detail?'btn danger':'task-stop-link'}${armed?' armed':''}" type="button" data-stop-task="${esc(t.id)}" title="${armed?'再点一次立即停止':'停止这个任务'}">${armed?'确认停止':detail?'停止任务':'停止'}</button>`;
+}
 function conversationAction(t,detail=false){
- const label=detail?(t.execution_backend==='claude'?'在终端打开 Claude 对话':'在终端打开 Codex 对话'):'打开对话';
+ const label=detail?(t.execution_backend==='claude'?'在终端打开 Claude 对话':t.execution_backend==='gemini'?'在终端打开 agy 对话':'在终端打开 Codex 对话'):'打开对话';
  const style=detail?'btn ghost':'task-conversation-link';
  if(!t.thread_id)return `<button class="${style}" type="button" disabled title="任务尚未建立对话">${label}</button>`;
  const busy=t.status==='等待 Codex'||t.status==='执行中';
  return `<button class="${style}" type="button" data-open-conversation="${esc(t.id)}" ${busy?'disabled title="正在执行，完成后可打开"':''}>${label}</button>`;
 }
-function taskRow(t) { return `<div class="task" data-task="${esc(t.id)}"><div class="task-main"><div class="meta-row"><span class="source-chip task-source-label" title="${esc(t.source_label||t.collaborator_name||t.source)}">${esc(t.source_label||t.collaborator_name||t.source)}</span></div><div class="task-title">${esc(t.archive_name||t.title)}</div></div>${taskBadge(t)}<div class="task-tail"><div class="time">${timeText(t.updated_at)}</div>${conversationAction(t)}</div></div>`; }
+const hm = ts => new Date(ts*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+const sameDay = (a,b) => new Date(a*1000).toDateString()===new Date(b*1000).toDateString();
+function duration(sec){sec=Math.max(0,Math.round(sec));if(sec<60)return sec+' 秒';const m=Math.round(sec/60);if(m<60)return m+' 分钟';const h=Math.floor(m/60),r=m%60;if(h<24)return h+' 小时'+(r?' '+r+' 分':'');return Math.floor(h/24)+' 天 '+(h%24)+' 小时';}
+const wrapperText = s => /^(本轮完整请求较长|你是|这条是同一)/.test(String(s||'').trim());
+function taskWhat(t){ if(t.request_text)return t.request_text; const title=t.archive_name||t.title||''; return wrapperText(title)?'（未记录原话，点开查看详情）':title; }
+function taskWho(t){
+ const who=t.requester, to=t.assistant_name||t.collaborator_name||t.source;
+ const where=t.group_name?`在「${esc(t.group_name)}」`:t.chat_type==='p2p'?'私聊':'';
+ if(!who)return `<span class="who-line"><b>${esc(t.source_label||t.collaborator_name||t.source)}</b></span>`;
+ const verb={collab:'委托',schedule:'触发'}[t.request_kind]||'找';
+ const tag=t.request_kind==='collab'?'<span class="who-tag">助手协作</span>':t.request_kind==='bot'?'<span class="who-tag">机器人消息</span>':t.topic_followup?'<span class="who-tag">话题追问</span>':'';
+ return `<span class="who-line"><b class="who ${esc(t.request_kind||'')}">${esc(who)}</b> ${verb} <b>${esc(to)}</b>${where?` <span class="where">· ${where}</span>`:''}${tag}</span>`;
+}
+function taskWhen(t){
+ const s=taskStatus(t), c=statusClass(s), start=t.created_at, end=t.updated_at;
+ const begin=`${timeText(start)} 发起`;
+ if(c==='done'||c==='fail')return `${begin} · ${esc(s)}于 ${sameDay(start,end)?hm(end):timeText(end)}，用时 ${duration(end-start)}`;
+ if(c==='run')return `${begin} · 已进行 ${duration(Date.now()/1000-start)}`;
+ return `${begin} · ${esc(s)}，已等 ${duration(Date.now()/1000-start)}`;
+}
+function taskRow(t) { return `<div class="task" data-task="${esc(t.id)}"><div class="task-main"><div class="meta-row">${taskWho(t)}</div><div class="task-title" title="${esc(taskWhat(t))}">${esc(taskWhat(t))}</div><div class="task-sub">${taskWhen(t)}</div></div>${taskBadge(t)}<div class="task-tail">${conversationAction(t)}${stopAction(t)}</div></div>`; }
+function stuckRow(m) {
+ const first=m.submit_first_failed?new Date(m.submit_first_failed*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+ const sub=[`已重试 ${m.submit_failures} 次`,m.submit_error?`原因：${m.submit_error}`:'',first?`首次失败 ${first}`:'',m.notified?'已在聊天里提醒':'尚未提醒'].filter(Boolean).join(' · ');
+ return `<div class="task stuck"><div class="task-main"><div class="meta-row">${esc(m.assistant)} · ${m.chat_type==='group'?'群聊':'私聊'}</div><div class="task-title" title="${esc(m.text)}">${esc(m.text)}</div><div class="task-sub">${esc(sub)}</div></div><div class="task-tail"><button type="button" class="task-stop-link" data-stuck-app="${esc(m.app)}" data-stuck-message="${esc(m.message_id)}">取消</button></div></div>`;
+}
+function renderStuck() {
+ const items=state.stuck||[];
+ $('stuckSection').classList.toggle('hidden',items.length===0); $('stuckCount').textContent=items.length;
+ setHtmlIfChanged('stuckList',items.map(stuckRow).join(''));
+}
 function renderTasks() {
- const tasks=state.tasks; const attention=tasks.filter(t=>['需要你处理','流程受阻','等待审核'].includes(taskStatus(t))); const others=tasks.filter(t=>!attention.includes(t));
+ const cli=state.cliFilter||''; const view=state.taskView||'all';
+ const tasks=state.tasks; const shown=tasks.filter(t=>!cli||(t.execution_backend||'codex')===cli);
+ const attention=shown.filter(t=>['需要你处理','流程受阻','等待审核'].includes(taskStatus(t))); const rest=shown.filter(t=>!attention.includes(t));
+ const running=rest.filter(t=>t.status==='执行中'), queued=rest.filter(t=>t.status==='等待 Codex'), done=rest.filter(t=>t.status==='已完成'), failed=rest.filter(t=>['失败','已停止'].includes(t.status));
+ const others=view==='running'?running:view==='queued'?queued:view==='done'?done:view==='failed'?failed:rest;
+ $('countAll').textContent=rest.length; $('countRunning').textContent=running.length; $('countQueued').textContent=queued.length; $('countDone').textContent=done.length; $('countFailed').textContent=failed.length;
+ document.querySelectorAll('#taskTabs button').forEach(b=>{const on=b.dataset.view===view;b.classList.toggle('active',on);b.setAttribute('aria-selected',on);});
  const paired=(state.feishu?.allowed_open_ids||[]).length>0||(state.feishu?.allowed_chat_ids||[]).length>0;
  $('firstUseTitle').textContent=paired?'等待第一条飞书任务':state.feishu?.has_secret?'完成飞书配对':'还没有外部任务';
  $('firstUseDescription').textContent=paired?'向已配对的飞书机器人发送一条普通消息，任务会显示在这里。':state.feishu?.has_secret?'应用已连接；完成机器人设置和身份配对后即可发送任务。':state.connections.length?'连接已创建；从任务来源发送一条消息，验证它能否进入 Codex。':'连接飞书机器人后，可以直接在飞书里给 Codex 派任务。';
  $('firstConnect').textContent=paired||state.feishu?.has_secret?'查看飞书接入':'连接飞书机器人';
  $('firstUseEmpty').classList.toggle('hidden',tasks.length>0); $('taskContent').classList.toggle('hidden',tasks.length===0);
  $('attentionSection').classList.toggle('hidden',attention.length===0); $('attentionCount').textContent=attention.length; setHtmlIfChanged('attentionList',attention.map(taskRow).join(''));
- $('recentCount').textContent=Math.min(others.length,8); setHtmlIfChanged('recentList',others.slice(0,8).map(taskRow).join(''));
+ setHtmlIfChanged('recentList',others.length?others.slice(0,8).map(taskRow).join(''):`<div class="task-empty">${view==='running'?'没有进行中的任务':view==='queued'?'没有排队中的任务':view==='done'?'没有已完成的任务':view==='failed'?'没有失败或已停止的任务':'没有任务'}${cli?'（当前 CLI 筛选）':''}</div>`);
  $('historyToggle').classList.toggle('hidden',others.length<=8); $('historyList').classList.toggle('hidden',!state.history); setHtmlIfChanged('historyItems',others.slice(8).map(taskRow).join('')); $('historyChevron').textContent=state.history?'⌄':'›';
 }
 function renderConnections() {
  if(!state.feishuCatalogReady){setHtmlIfChanged('connectionsGrid',`<div class="empty-card">${state.feishuCatalogError?'飞书连接暂时无法读取，请刷新页面后重试。':'正在整理连接…'}</div>`);return;}
  const other=state.connections.filter(c=>!state.feishuConnectionIds.has(c.id)&&!state.feishuConnectionNames.has(c.source.trim()));
- const cards=other.map(c=>`<div class="conn-card"><div class="conn-head"><div><div class="conn-title">${esc(c.source)} → ${esc(c.project_name)}</div><div class="config-help">${c.execution_backend==='claude'?'Claude Code CLI':'Codex CLI · GPT'}</div></div>${badge(c.status)}</div><div class="conn-actions"><button class="btn" data-copy="${esc(c.id)}">复制连接信息</button><button class="btn ghost" data-settings="${esc(c.id)}">设置</button><button class="btn ghost" data-remove-connection="${esc(c.id)}">删除</button></div>${state.connectionToRemove===c.id?`<div class="conn-remove-confirm"><p>删除后将停止接收新任务，历史任务保留。可从「已删除连接」恢复。</p><button class="btn" data-cancel-remove-connection="${esc(c.id)}">取消</button> <button class="btn primary" data-confirm-remove-connection="${esc(c.id)}" ${state.connectionChangeBusy?'disabled':''}>确认删除</button></div>`:''}</div>`).join('');
+ const cards=other.map(c=>`<div class="conn-card"><div class="conn-head"><div><div class="conn-title">${esc(c.source)} → ${esc(c.project_name)}</div><div class="config-help">${c.execution_backend==='claude'?'Claude Code CLI':c.execution_backend==='gemini'?'agy CLI':'Codex CLI · GPT'}</div></div>${badge(c.status)}</div><div class="conn-actions"><button class="btn" data-copy="${esc(c.id)}">复制连接信息</button><button class="btn ghost" data-settings="${esc(c.id)}">设置</button><button class="btn ghost" data-remove-connection="${esc(c.id)}">删除</button></div>${state.connectionToRemove===c.id?`<div class="conn-remove-confirm"><p>删除后将停止接收新任务，历史任务保留。可从「已删除连接」恢复。</p><button class="btn" data-cancel-remove-connection="${esc(c.id)}">取消</button> <button class="btn primary" data-confirm-remove-connection="${esc(c.id)}" ${state.connectionChangeBusy?'disabled':''}>确认删除</button></div>`:''}</div>`).join('');
  const removed=state.deletedConnections;
  const archive=removed.length?`<details class="removed-connections"><summary>已删除连接 · ${removed.length}</summary>${removed.map(c=>`<div class="removed-connection"><span>${esc(c.source)} → ${esc(c.project_name)}</span><button class="btn ghost" data-restore-connection="${esc(c.id)}" ${state.connectionChangeBusy?'disabled':''}>恢复</button></div>`).join('')}</details>`:'';
  setHtmlIfChanged('connectionsGrid',(cards||'<div class="empty-card">没有其他连接。飞书机器人和群请在「飞书」页管理。</div>')+archive);
@@ -75,7 +116,8 @@ async function refresh(force=false) {
    const read=async(path,label)=>{try{return await api(path);}catch(e){await new Promise(r=>setTimeout(r,800));try{return await api(path);}catch(e2){throw new Error(label+'：'+e2.message);}}};
    const [runtime,projects,connections,deletedConnections,tasks,feishu]=await Promise.all([read('/healthz','服务状态'),read('/api/projects','工作目录'),read('/api/connections','连接列表'),read('/api/connections/deleted','已删除连接'),read('/api/tasks?compact=1','任务列表'),read('/api/feishu','飞书设置')]);
    state.projects=projects; state.connections=connections; state.deletedConnections=deletedConnections; state.tasks=tasks; state.feishu=feishu;
-   renderTasks(); renderConnections(); if(state.page==='feishu')renderFeishu(); 
+   state.stuck=await api('/api/stuck-messages').catch(()=>state.stuck||[]);
+   renderTasks(); renderStuck(); renderConnections(); if(state.page==='feishu')renderFeishu(); 
    panelRefreshNotice(null,runtime.status==='paused');
    if(state.drawer?.kind==='task')await showTask(state.drawer.id,false);
    return true;
@@ -234,11 +276,11 @@ async function showTask(id,focus=true) {
   const t=await api('/api/tasks/'+encodeURIComponent(id));
   if(!focus && state.drawer?.id!==id)return;
   const messages=t.messages.map(m=>`<div class="result-box" style="white-space:pre-wrap;margin:10px 0"><small>${timeText(m.created_at)}</small><p>${esc(m.content)}</p></div>`).join('');
-  let action=conversationAction(t,true);
+  let action=conversationAction(t,true)+' '+stopAction(t,true);
   if(!t.archived && t.error_code==='project_unavailable')action+=` <button class="btn primary" data-repath="${esc(t.connection_id)}">重新选择项目</button>`;
   if(!t.archived && t.approval)action+=`<div class="cred"><p>${esc(t.approval.detail)}</p><button class="btn primary" data-approval="${esc(t.approval.id)}" data-decision="accept" ${state.pending.approval?'disabled':''}>允许此操作</button> <button class="btn" data-approval="${esc(t.approval.id)}" data-decision="decline" ${state.pending.approval?'disabled':''}>拒绝</button></div>`;
   const collaboration=(t.collaboration?`<section class="detail-section"><h3>协作任务 · ${esc(t.collaboration.name)}</h3><button class="mini-link" data-task="${esc(t.collaboration.parent_task_id)}">查看委托任务</button><p class="config-help">结果交回委托助手，由最初接待你的助手统一回复。</p></section>`:'')+(t.children?.length?`<section class="detail-section"><h3>分配给其他助手的任务</h3>${t.children.map(c=>`<p><button class="mini-link" data-task="${esc(c.id)}">${esc(c.name)}</button> · ${esc(taskStatus(c))}</p>`).join('')}</section>`:'');
-  const html=`<h2 class="detail-title">${esc(t.archive_name||t.title)}</h2><div class="detail-grid"><div class="detail-item"><label>状态</label><strong>${esc(taskStatus(t))}</strong></div><div class="detail-item"><label>执行工具</label><strong>${t.execution_backend==='claude'?'Claude Code CLI':'Codex CLI · GPT'}</strong></div><div class="detail-item"><label>时间</label><strong>${timeText(t.created_at)}</strong></div></div>${t.archived?'<p class="config-help">这是改版前的历史记录，仅供查看。新任务请从飞书发送一条新消息，将按当前 Prompt 执行。</p>':''}${collaboration}<section class="detail-section"><h3>任务回复</h3><div class="result-box" style="white-space:pre-wrap">${esc(t.result||'尚无回复。')}</div><div style="margin-top:12px">${action}</div></section><details class="detail-section"><summary>任务消息记录</summary>${messages}</details>`;
+  const html=`<div class="meta-row">${taskWho(t)}</div><h2 class="detail-title detail-request">${esc(taskWhat(t))}</h2><div class="detail-grid"><div class="detail-item"><label>谁发起</label><strong>${esc(t.requester||'未记录')}</strong></div><div class="detail-item"><label>交给</label><strong>${esc(t.source_label||t.assistant_name||t.source)}</strong></div><div class="detail-item"><label>状态</label><strong>${esc(taskStatus(t))}</strong></div><div class="detail-item"><label>执行工具</label><strong>${t.execution_backend==='claude'?'Claude Code CLI':t.execution_backend==='gemini'?'agy CLI':'Codex CLI · GPT'}</strong></div><div class="detail-item" style="grid-column:1/-1"><label>时间</label><strong>${taskWhen(t)}</strong></div></div>${t.archived?'<p class="config-help">这是改版前的历史记录，仅供查看。新任务请从飞书发送一条新消息，将按当前 Prompt 执行。</p>':''}${collaboration}<section class="detail-section"><h3>任务回复</h3><div class="result-box" style="white-space:pre-wrap">${esc(t.result||'尚无回复。')}</div><div style="margin-top:12px">${action}</div></section><details class="detail-section"><summary>任务消息记录</summary>${messages}</details>`;
   openOverlay('task','任务详情',html);state.drawer={kind:'task',id};
   const prior=taskDetailFailures.get(id);
   if(prior&&$('drawerFeedback').dataset.pollTask===id){
@@ -252,7 +294,7 @@ async function showTask(id,focus=true) {
   $('drawerFeedback').dataset.pollTask=id;
  }
 }
-function connectionText(c) { return `请通过这个连接发送任务：\n连接：${c.source} → ${c.project_name}\n执行工具：${c.execution_backend==='claude'?'Claude Code CLI':'Codex CLI · GPT'}\n接口：${c.endpoint}\n密钥：${c.api_key}\n\n新任务：POST 接口，Authorization: Bearer <密钥>，Content-Type: application/json，JSON: {"message":"任务内容","request_id":"唯一请求编号"}。\n继续同一个任务：在 JSON 中加上返回的 task_id；每条新消息使用新的 request_id。\n查询状态：GET ${c.endpoint}/<task_id>，使用同一密钥。`; }
+function connectionText(c) { return `请通过这个连接发送任务：\n连接：${c.source} → ${c.project_name}\n执行工具：${c.execution_backend==='claude'?'Claude Code CLI':c.execution_backend==='gemini'?'agy CLI':'Codex CLI · GPT'}\n接口：${c.endpoint}\n密钥：${c.api_key}\n\n新任务：POST 接口，Authorization: Bearer <密钥>，Content-Type: application/json，JSON: {"message":"任务内容","request_id":"唯一请求编号"}。\n继续同一个任务：在 JSON 中加上返回的 task_id；每条新消息使用新的 request_id。\n查询状态：GET ${c.endpoint}/<task_id>，使用同一密钥。`; }
 function legacyCopy(text) {
  const field=document.createElement('textarea');
  field.value=text;
@@ -317,7 +359,7 @@ async function nextStep(){
  }catch(e){feedback('connectionFeedback',e.message,'error');}
  finally{state.pending.connection=false;$('nextBtn').disabled=false;$('cancelBtn').disabled=false;if(!state.newConnection)$('nextBtn').textContent='创建连接';}
 }
-document.addEventListener('click',async e=>{ const target=e.target.closest('button,[data-task],a'); if(!target)return; if(target.id==='quickConfirmPair')return quickPair('confirm'); if(target.dataset.page) return switchPage(target.dataset.page); if(target.dataset.openConversation){target.disabled=true;const label=target.textContent;target.textContent='正在打开…';try{await api('/api/tasks/'+encodeURIComponent(target.dataset.openConversation)+'/open-conversation',{method:'POST',body:'{}'});toast('对话已在终端打开');}catch(err){toast(err.message);}finally{target.disabled=false;target.textContent=label;}return;} if(target.dataset.task) return showTask(target.dataset.task); if(target.dataset.approval){ if(state.pending.approval)return; const taskId=state.drawer?.id; state.pending.approval=true; document.querySelectorAll('#drawerBody [data-approval]').forEach(button=>button.disabled=true); feedback('drawerFeedback','正在提交决定…'); try{await api('/api/approvals/'+encodeURIComponent(target.dataset.approval),{method:'POST',body:JSON.stringify({decision:target.dataset.decision})}); state.pending.approval=false; await showTask(taskId,false); feedback('drawerFeedback','决定已提交，任务状态已更新。','success');}catch(err){state.pending.approval=false; document.querySelectorAll('#drawerBody [data-approval]').forEach(button=>button.disabled=false); feedback('drawerFeedback',err.message,'error');} return; } if(target.dataset.copy) return copyConnection(target.dataset.copy); if(target.dataset.repath) return showSettings(target.dataset.repath,true); if(target.dataset.settings) return showSettings(target.dataset.settings); if(target.dataset.toggle){ try{const c=state.connections.find(x=>x.id===target.dataset.toggle); await api('/api/connections/'+encodeURIComponent(c.id),{method:'PATCH',body:JSON.stringify({status:c.status==='已停用'?'待验证':'已停用'})}); await refresh(); await showSettings(c.id); toast('连接设置已更新');}catch(err){toast(err.message);} return;} if(target.dataset.savePath){try{await api('/api/projects/'+encodeURIComponent(target.dataset.savePath),{method:'PATCH',body:JSON.stringify({path:$('projectPath').value})}); await refresh(); toast('项目位置已更新');}catch(err){toast(err.message);}return;} if(target.id==='showTechnical'){ $('technicalDetails').classList.toggle('hidden'); return $('projectRepair').classList.toggle('hidden'); } });
+document.addEventListener('click',async e=>{ const target=e.target.closest('button,[data-task],a'); if(!target)return; if(target.id==='quickConfirmPair')return quickPair('confirm'); if(target.dataset.page) return switchPage(target.dataset.page); if(target.dataset.openConversation){target.disabled=true;const label=target.textContent;target.textContent='正在打开…';try{await api('/api/tasks/'+encodeURIComponent(target.dataset.openConversation)+'/open-conversation',{method:'POST',body:'{}'});toast('对话已在终端打开');}catch(err){toast(err.message);}finally{target.disabled=false;target.textContent=label;}return;} if(target.dataset.stopTask){const sid=target.dataset.stopTask;if(state.stopConfirm!==sid){state.stopConfirm=sid;clearTimeout(state.stopConfirmTimer);state.stopConfirmTimer=setTimeout(()=>{if(state.stopConfirm===sid){state.stopConfirm=null;renderTasks();if(state.drawer?.kind==='task')showTask(state.drawer.id,false);}},5000);renderTasks();if(state.drawer?.kind==='task')await showTask(state.drawer.id,false);return;}state.stopConfirm=null;target.disabled=true;target.textContent='正在停止…';try{await api('/api/tasks/'+encodeURIComponent(target.dataset.stopTask)+'/stop',{method:'POST',body:'{}'});toast('任务已停止');await refresh(true);}catch(err){toast(err.message);target.disabled=false;target.textContent='停止';}return;} if(target.dataset.task) return showTask(target.dataset.task); if(target.dataset.approval){ if(state.pending.approval)return; const taskId=state.drawer?.id; state.pending.approval=true; document.querySelectorAll('#drawerBody [data-approval]').forEach(button=>button.disabled=true); feedback('drawerFeedback','正在提交决定…'); try{await api('/api/approvals/'+encodeURIComponent(target.dataset.approval),{method:'POST',body:JSON.stringify({decision:target.dataset.decision})}); state.pending.approval=false; await showTask(taskId,false); feedback('drawerFeedback','决定已提交，任务状态已更新。','success');}catch(err){state.pending.approval=false; document.querySelectorAll('#drawerBody [data-approval]').forEach(button=>button.disabled=false); feedback('drawerFeedback',err.message,'error');} return; } if(target.dataset.copy) return copyConnection(target.dataset.copy); if(target.dataset.repath) return showSettings(target.dataset.repath,true); if(target.dataset.settings) return showSettings(target.dataset.settings); if(target.dataset.toggle){ try{const c=state.connections.find(x=>x.id===target.dataset.toggle); await api('/api/connections/'+encodeURIComponent(c.id),{method:'PATCH',body:JSON.stringify({status:c.status==='已停用'?'待验证':'已停用'})}); await refresh(); await showSettings(c.id); toast('连接设置已更新');}catch(err){toast(err.message);} return;} if(target.dataset.savePath){try{await api('/api/projects/'+encodeURIComponent(target.dataset.savePath),{method:'PATCH',body:JSON.stringify({path:$('projectPath').value})}); await refresh(); toast('项目位置已更新');}catch(err){toast(err.message);}return;} if(target.id==='showTechnical'){ $('technicalDetails').classList.toggle('hidden'); return $('projectRepair').classList.toggle('hidden'); } });
 document.addEventListener('click',async e=>{
  const button=e.target.closest('[data-remove-connection],[data-cancel-remove-connection],[data-confirm-remove-connection],[data-restore-connection]');
  if(!button||state.connectionChangeBusy)return;
@@ -335,7 +377,7 @@ document.addEventListener('click',async e=>{
  }catch(err){toast(err.message);}
  finally{state.connectionChangeBusy=false;renderConnections();}
 });
-$('primaryAction').onclick=openNewConnection; $('firstConnect').onclick=()=>switchPage('feishu'); $('firstOtherConnect').onclick=()=>{switchPage('connections');openNewConnection();}; $('closeDrawer').onclick=closeDrawer; $('closeModal').onclick=closeModal; $('cancelBtn').onclick=closeModal; $('overlay').onclick=()=>{closeDrawer();closeModal();}; $('nextBtn').onclick=nextStep; $('backBtn').onclick=()=>{}; $('sourceName').oninput=()=>{updateRoute();feedback('connectionFeedback');}; $('projectSelect').onchange=()=>{updateRoute();feedback('connectionFeedback');}; $('copyNew').onclick=()=>copyConnection(state.newConnection.id); $('showNewTechnical').onclick=async()=>{const c=await api('/api/connections/'+encodeURIComponent(state.newConnection.id)); $('newTechnical').innerHTML=`<div class="cred-label">接口地址</div><div class="cred-value" style="white-space:normal">${esc(c.endpoint)}</div><div class="cred-label" style="margin-top:12px">密钥</div><div class="cred-value" style="white-space:normal;word-break:break-all">${esc(c.api_key)}</div>`; $('newTechnical').classList.toggle('hidden');}; $('historyToggle').onclick=()=>{state.history=!state.history;renderTasks();}; document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeModal();}});
+$('primaryAction').onclick=openNewConnection; $('firstConnect').onclick=()=>switchPage('feishu'); $('firstOtherConnect').onclick=()=>{switchPage('connections');openNewConnection();}; $('closeDrawer').onclick=closeDrawer; $('closeModal').onclick=closeModal; $('cancelBtn').onclick=closeModal; $('overlay').onclick=()=>{closeDrawer();closeModal();}; $('nextBtn').onclick=nextStep; $('backBtn').onclick=()=>{}; $('sourceName').oninput=()=>{updateRoute();feedback('connectionFeedback');}; $('projectSelect').onchange=()=>{updateRoute();feedback('connectionFeedback');}; $('copyNew').onclick=()=>copyConnection(state.newConnection.id); $('showNewTechnical').onclick=async()=>{const c=await api('/api/connections/'+encodeURIComponent(state.newConnection.id)); $('newTechnical').innerHTML=`<div class="cred-label">接口地址</div><div class="cred-value" style="white-space:normal">${esc(c.endpoint)}</div><div class="cred-label" style="margin-top:12px">密钥</div><div class="cred-value" style="white-space:normal;word-break:break-all">${esc(c.api_key)}</div>`; $('newTechnical').classList.toggle('hidden');}; $('historyToggle').onclick=()=>{state.history=!state.history;renderTasks();}; $('taskTabs').onclick=e=>{const b=e.target.closest('button[data-view]');if(!b)return;state.taskView=b.dataset.view;renderTasks();}; $('cliFilter').onchange=e=>{state.cliFilter=e.target.value;renderTasks();}; document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeModal();}});
 $('feishuForm').addEventListener('submit',saveFeishu);
 $('feishuForm').addEventListener('input',e=>{state.feishuDirty=true;feedback('advancedFeedback');validateFeishuPrompt();});
 const markQuickDirty=()=>{state.quickDirty=true;feedback('quickSetupFeedback');feedback('quickCheckFeedback');feedback('quickPairFeedback');renderQuickFeishu();};
@@ -423,3 +465,11 @@ document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)r
  if(t.id==='clearClaudeToken'){if(!confirm('删除备用 Token？之后登录失效时 Claude 任务会直接失败。'))return;return saveClaudeAuth({clear:true},'已删除备用 Token。');}
 });
 document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;if(t.id==='saveConcurrency')return saveConcurrency();if(t.dataset.concStep){const input=$('conc_'+t.dataset.backend);const max=state.concurrency?.max||20;input.value=Math.min(max,Math.max(1,(Number(input.value)||1)+Number(t.dataset.concStep)));}});
+
+$('stuckList')?.addEventListener('click',async e=>{
+ const button=e.target.closest('[data-stuck-message]'); if(!button)return;
+ if(!confirm('取消后这条消息不再处理，确定吗？'))return;
+ button.disabled=true;
+ try{await api('/api/stuck-messages/cancel',{method:'POST',body:JSON.stringify({app:button.dataset.stuckApp,message_id:button.dataset.stuckMessage})});toast('已取消这条消息');await refresh(true);}
+ catch(err){toast(err.message);button.disabled=false;}
+});

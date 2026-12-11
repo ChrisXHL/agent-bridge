@@ -21,7 +21,9 @@ LOGIN_FAIL_HOLD = 600        # after an auth failure, prefer the token for this 
 EXPIRY_MARGIN = 300          # treat a login expiring within 5 minutes as expired
 _AUTH_ERROR_MARKERS = ("oauth token has expired", "invalid api key", "please run /login", "not logged in",
                        "authentication_error", "invalid bearer token", "api error: 401", "login expired",
-                       "invalid authentication credentials", "oauth token revoked")
+                       "invalid authentication credentials", "oauth token revoked",
+                       # 2026-12-06: concurrent turns racing to refresh the browser login
+                       "failed to refresh oauth token", "oauth session expired")
 
 _lock = threading.Lock()
 _state_dir = None

@@ -390,7 +390,9 @@ class GroupTopics:
     def reconcile(self):
         # Events describe actual durable task state, never fabricated role play.
         with self.store.db() as db:
-            rows=[dict(r) for r in db.execute('SELECT c.*,t.status,t.error_code,m.delivery FROM assistant_calls c JOIN tasks t ON t.id=c.child_task JOIN messages m ON m.task_id=t.id ORDER BY c.created_at')]
+            # 2026-12-03: only these statuses can emit below; scanning every call (1300+,
+            # each with a lineage lookup) made GET /v1/group-topics exceed the receiver timeout.
+            rows=[dict(r) for r in db.execute("SELECT c.*,t.status,t.error_code,m.delivery FROM assistant_calls c JOIN tasks t ON t.id=c.child_task JOIN messages m ON m.task_id=t.id WHERE t.status IN ('失败','已停止','需要你处理') ORDER BY c.created_at")]
         for row in rows:
             topic=self.task_topic(row['parent_task'])
             if not topic:continue

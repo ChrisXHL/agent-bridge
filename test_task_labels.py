@@ -43,6 +43,34 @@ class TaskLabelTests(unittest.TestCase):
         self.assertEqual(self.store.task(group, include_source=True)['source_label'], '研发群（资料助手）')
         self.assertEqual(self.store.task(private)['title'], '原有执行内容不变')
 
+    def test_requester_and_original_text(self):
+        tid = self.task('group', 'om_who')
+        row = {r['id']: r for r in self.store.tasks()}[tid]
+        self.assertEqual(row['request_text'], '原始请求')
+        self.assertEqual(row['requester'], '群成员')
+        self.assertEqual(row['request_kind'], 'person')
+        atomic_write(self.app / 'config.json', {'app_id': 'cli_labels', 'app_name': '资料助手',
+            'allowed_chat_ids': ['oc_team'], 'allowed_open_ids': ['ou_user'], 'connection_id': self.conn['id'],
+            'group_configs': {'oc_team': {'name': '研发群'}}})
+        self.assertEqual(self.store.task(tid, include_source=True)['requester'], '你')
+
+    def test_unlinked_receipt_matches_by_request_id(self):
+        import hashlib
+        rid = 'fs_' + hashlib.sha256(b'cli_labels:om_lost').hexdigest()[:48]
+        _, created = self.store.submit(self.store.connection(self.conn['id']), {'message': '执行内容'}, rid)
+        self.inbox.accept({'message_id': 'om_lost', 'chat_id': 'oc_team', 'chat_type': 'group', 'sender_id': 'ou_user',
+                          'app_id': 'cli_labels', 'connection_id': self.conn['id'],
+                          'text': '丢了关联的请求', 'prompt': '执行内容', 'route_json': '{}'})
+        row = self.store.task(created['task_id'], include_source=True)
+        self.assertEqual((row['source_label'], row['request_text']), ('研发群（资料助手）', '丢了关联的请求'))
+
+    def test_topic_header_is_not_shown_as_request(self):
+        from task_labels import requester
+        row = {'sender_id': 'cli_x', 'text': '【群话题补充；发言成员 ab12；点名 A】\n还没好吗？', 'route_json': '{}',
+               'message_id': 'om_1', 'chat_id': 'oc', 'chat_type': 'group'}
+        got = requester(self.root, {}, {'cli_x': '作图助手'}, row)
+        self.assertEqual((got['requester'], got['request_text']), ('作图助手', '还没好吗？'))
+
     def test_unknown_group_name_does_not_use_workspace(self):
         tid = self.task('group', 'om_missing', 'oc_deleted')
         self.assertEqual(self.store.task(tid, include_source=True)['source_label'], '群聊（名称未记录）（资料助手）')

@@ -1,13 +1,16 @@
 """Independent bot group @ intake; no real Feishu or execution backend calls."""
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from feishu_worker import FeishuAdapter, Inbox
+from group_mentions import install as install_group_mentions
 from test_feishu import FakeBridge, FakeSender, event
 
 
@@ -42,10 +45,11 @@ class BotMentionReceiveTests(unittest.TestCase):
         payload['event']['message']['root_id'] = root
         return payload
 
-    def history_message(self, mid, stamp, sender='cli_sender', mention=True, sender_type='app'):
+    def history_message(self, mid, stamp, sender='cli_sender', mention=True, sender_type='app',
+                        target='ou_receiver', open_bot_id=None):
         return SimpleNamespace(create_time=str(stamp), message_id=mid, msg_type='text',
-            sender=SimpleNamespace(sender_type=sender_type, id=sender),
-            mentions=[SimpleNamespace(id='ou_receiver', key='@receiver', name='接收助手')] if mention else [],
+            sender=SimpleNamespace(sender_type=sender_type, id=sender, open_bot_id=open_bot_id),
+            mentions=[SimpleNamespace(id=target, key='@receiver', name='接收助手')] if mention else [],
             body=SimpleNamespace(content=json.dumps({'text': '@receiver 新模型线索'})),
             parent_id='om_foreign_topic', root_id='om_foreign_root')
 
@@ -54,6 +58,14 @@ class BotMentionReceiveTests(unittest.TestCase):
             success=lambda: True, data=SimpleNamespace(items=items, has_more=False)))
         self.adapter.next_bot_poll = 0
         self.adapter.poll_bot_messages()
+
+    def reciprocal_history(self, stamp, count):
+        return [
+            self.history_message(f'om_bot_{i}', stamp + 3 * i, open_bot_id='ou_sender')
+            if i % 2 == 0 else
+            self.history_message(f'om_bot_{i}', stamp + 3 * i, sender='cli_receiver', target='ou_sender')
+            for i in range(count)
+        ]
 
     def test_real_bot_mention_uses_current_receiver_rules_and_independent_task(self):
         # Even a forged existing parent from this bot must not resume its task/rules.
@@ -152,24 +164,88 @@ class BotMentionReceiveTests(unittest.TestCase):
                 self.adapter.pump_once()
                 self.assertEqual(len(self.bridge.submissions), count)
 
+    def test_consecutive_one_way_mentions_all_reach_the_inbox(self):
+        self.poll([])
+        stamp = self.inbox.bot_message_cursor('oc_group') + 1000
+        count = self.adapter.BOT_STREAK_LIMIT * 3
+        batch = []
+        for i in range(count):
+            batch.extend([
+                self.history_message(f'om_single_{i}', stamp + 3 * i, open_bot_id='ou_sender'),
+                self.history_message(f'om_third_{i}', stamp + 3 * i + 1, sender='cli_third'),
+                self.history_message(f'om_to_person_{i}', stamp + 3 * i + 2,
+                                     sender='cli_receiver', target='ou_owner'),
+            ])
+        self.poll(batch)
+        for i in range(count):
+            self.assertIsNotNone(self.inbox.linked_source(f'om_single_{i}'))
+            self.assertIsNotNone(self.inbox.linked_source(f'om_third_{i}'))
+        self.assertEqual(self.sender.list_group_messages.call_count, 2)
+        self.adapter.pump_once()
+        self.assertEqual(len(self.bridge.submissions), count * 2)
+
     def test_bot_ping_pong_stops_after_limit_and_person_resets(self):
         self.poll([])  # first poll only sets the cursor
         stamp = int(time.time() * 1000) + 1000
         limit = self.adapter.BOT_STREAK_LIMIT
-        chain = [self.history_message('om_bot_%d' % i, stamp + i) for i in range(limit + 2)]
+        chain = self.reciprocal_history(stamp, limit + 3)
+        chain += [self.history_message('om_duplicate_direction', stamp + 1, open_bot_id='ou_sender')]
         self.poll(chain)
-        for i in range(limit):
+        for i in range(0, limit, 2):
             self.assertIsNotNone(self.inbox.linked_source('om_bot_%d' % i))
+        self.assertIsNotNone(self.inbox.linked_source('om_duplicate_direction'))
         self.assertIsNone(self.inbox.linked_source('om_bot_%d' % limit))
-        self.assertIsNone(self.inbox.linked_source('om_bot_%d' % (limit + 1)))
+        self.assertIsNone(self.inbox.linked_source('om_bot_%d' % (limit + 2)))
         person = self.history_message('om_person', stamp + 100, sender='ou_owner', sender_type='user', mention=False)
         self.poll(chain + [person, self.history_message('om_after_person', stamp + 101)])
         self.assertIsNotNone(self.inbox.linked_source('om_after_person'))
 
+    def test_recorded_batch_uses_chain_limit_and_keeps_fallback_for_other_messages(self):
+        ledger = Path(self.tmp.name) / 'bridge.sqlite3'
+        self.adapter.mention_ledger = ledger
+        self.poll([])
+        cursor = self.inbox.bot_message_cursor('oc_group')
+        stamp = cursor + 1000
+        limit = self.adapter.BOT_STREAK_LIMIT
+        ids = [f'om_independent_{i}' for i in range(limit + 2)]
+        blocked = {
+            'om_other_chat': ('oc_other', 'sent', ['asst_sender']),
+            'om_unsent': ('oc_group', 'pending', ['asst_sender']),
+            'om_over_limit': ('oc_group', 'sent', ['asst_sender'] * limit),
+        }
+        with closing(sqlite3.connect(ledger)) as db, db:
+            install_group_mentions(db)
+            for mid, (chat, state, chain) in {
+                **{mid: ('oc_group', 'sent', ['asst_sender']) for mid in ids},
+                **blocked,
+            }.items():
+                db.execute(
+                    """INSERT INTO assistant_group_mentions
+                       (id,task_id,root_task,request_id,actor_id,target_id,chat_id,text,
+                        ancestry,state,outbound_id,created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (mid, 'root', 'root', mid, 'asst_sender', 'asst_receiver',
+                     chat, '', json.dumps(chain), state, mid, time.time()),
+                )
+        existing = self.history_message(ids[0], cursor)
+        earlier = self.reciprocal_history(cursor - 100, limit)
+        new = [self.history_message(mid, stamp + i) for i, mid in enumerate(ids[1:])]
+        other = [self.history_message(mid, stamp + 100 + i)
+                 for i, mid in enumerate([*blocked, 'om_untracked'])]
+        self.poll(earlier + [existing] + new + other)
+        for mid in ids[1:]:
+            self.assertIsNotNone(self.inbox.linked_source(mid))
+        for mid in [ids[0], *blocked, 'om_untracked']:
+            self.assertIsNone(self.inbox.linked_source(mid))
+
     def test_pushed_bot_mention_is_also_stopped_after_limit(self):
         stamp = int(time.time() * 1000)
         limit = self.adapter.BOT_STREAK_LIMIT
-        history = [self.history_message('om_hist_%d' % i, stamp + i) for i in range(limit)]
+        history = self.reciprocal_history(stamp, limit)
+        # Older history responses may omit open_bot_id for a locally connected peer.
+        for message in history:
+            message.sender.open_bot_id = None
+        self.adapter.bot_open_id_for = Mock(return_value='ou_sender')
         self.sender.list_group_messages = Mock(return_value=SimpleNamespace(
             success=lambda: True, data=SimpleNamespace(items=history, has_more=False)))
         mentions = [{'id': {'open_id': 'ou_receiver'}, 'key': '@receiver'}]
@@ -198,6 +274,41 @@ class BotMentionReceiveTests(unittest.TestCase):
         for mid in ('om_old_history', 'om_ambient', 'om_self_app', 'om_self_open', 'om_user_history'):
             self.assertIsNone(self.inbox.linked_source(mid))
         self.assertIsNotNone(self.inbox.linked_source('om_targeted'))
+
+    def test_worker_restart_skips_old_cursor_boundary_but_preserves_live_timestamp_ties(self):
+        self.poll([])
+        old_cursor = self.inbox.bot_message_cursor('oc_group')
+        old = self.history_message('om_previously_rejected', old_cursor)
+        first = self.history_message('om_live_first', old_cursor + 1000)
+        same_time = self.history_message('om_live_later', old_cursor + 1000)
+        self.adapter = FeishuAdapter(self.config, self.inbox, self.bridge, self.sender)
+        self.poll([first, old])
+        self.poll([same_time, first, old])
+        self.assertIsNone(self.inbox.linked_source(old.message_id))
+        self.assertIsNotNone(self.inbox.linked_source(first.message_id))
+        self.assertIsNotNone(self.inbox.linked_source(same_time.message_id))
+
+    def test_backlog_beyond_page_limit_skips_stale_history_and_advances_cursor(self):
+        self.poll([])
+        now_ms = int(time.time() * 1000)
+        with self.inbox.db() as db:
+            db.execute('UPDATE bot_message_cursors SET last_created_ms=? WHERE chat_id=?',
+                       (now_ms - 7200 * 1000, 'oc_group'))
+        stale = self.history_message('om_stale_backlog', now_ms - 3600 * 1000)
+        fresh = self.history_message('om_fresh_backlog', now_ms + 1000)
+        self.sender.list_group_messages = Mock(return_value=SimpleNamespace(
+            success=lambda: True, data=SimpleNamespace(items=[fresh, stale], has_more=True,
+                                                       page_token='next')))
+        self.adapter.next_bot_poll = 0
+        self.adapter.poll_bot_messages()
+        # 20 backlog pages, plus the chain-history read for the fresh @
+        self.assertGreaterEqual(self.sender.list_group_messages.call_count, 20)
+        self.assertIsNone(self.inbox.linked_source('om_stale_backlog'))
+        self.assertIsNotNone(self.inbox.linked_source('om_fresh_backlog'))
+        self.assertEqual(self.inbox.bot_message_cursor('oc_group'), now_ms + 1000)
+        # the next poll completes normally instead of re-reading the backlog
+        self.poll([])
+        self.assertEqual(self.sender.list_group_messages.call_count, 1)
 
     def test_poll_skips_disabled_unallowed_and_management_groups(self):
         self.config['group_configs']['oc_unallowed'] = {'enabled': True}

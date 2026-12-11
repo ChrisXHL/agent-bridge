@@ -1,7 +1,7 @@
 /* Multiple group configurations, with credentials kept at application level. */
 (() => {
  const node=id=>document.getElementById(id), safe=esc;
- const vm={catalog:{apps:[],groups:[],archived_accounts:[]},busy:false,group:null,app:null,linkJobId:null,accountId:null,accountToRemove:null,botToDisable:null,botToDelete:null,exportRef:null,groupDirty:false,appDirty:false,importKind:null,section:sessionStorage.getItem('feishuSection')==='assistants'?'assistants':'accounts'};
+ const vm={catalog:{apps:[],groups:[],archived_accounts:[]},busy:false,group:null,app:null,linkJobId:null,accountId:null,accountToRemove:null,botToDisable:null,botToDelete:null,exportRef:null,groupDirty:false,appDirty:false,importKind:null,models:{},section:sessionStorage.getItem('feishuSection')==='assistants'?'assistants':'accounts'};
  const area=node('groupsWorkspace');
  function showSection(section){
   vm.section=section;sessionStorage.setItem('feishuSection',section);
@@ -14,7 +14,7 @@
  node('feishuAccountsTab').onclick=()=>showSection('accounts');
  node('feishuAssistantsTab').onclick=()=>showSection('assistants');
  showSection(vm.section);
- area.innerHTML=`<div class="groups-toolbar"><div class="groups-toolbar-actions"><input class="input bot-search" id="botSearch" type="search" placeholder="查找机器人" aria-label="查找机器人"><button class="btn ghost" id="openMigration">批量导出 / 导入</button><button class="btn" id="addApplication">接入已有机器人</button><button class="btn ghost" id="addApplicationManual">手动接入</button><button class="btn primary" id="addGroup">＋ 添加群</button></div></div>
+ area.innerHTML=`<div class="groups-toolbar"><div class="groups-toolbar-actions"><input class="input bot-search" id="botSearch" type="search" placeholder="查找机器人" aria-label="查找机器人"><label class="cli-filter">CLI <select id="botCliFilter" aria-label="按执行工具筛选机器人"><option value="">全部</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="gemini">agy</option></select></label><button class="btn ghost" id="openMigration">批量导出 / 导入</button><button class="btn" id="addApplication">接入已有机器人</button><button class="btn ghost" id="addApplicationManual">手动接入</button><button class="btn primary" id="addGroup">＋ 添加群</button></div></div>
  <p id="bridgeCli" class="bridge-cli">切换执行工具只影响新任务。</p>
  <section id="migrationPanel" class="group-editor hidden" aria-labelledby="migrationTitle"><div class="migration-heading"><h2 id="migrationTitle">迁移机器人</h2><button class="btn ghost" id="migrationBack" type="button">返回机器人列表</button></div><p class="config-help">也可以直接告诉当前 Agent：帮我把指定机器人迁到另一台电脑。</p><div class="migration-switch"><button class="btn active" id="migrationExportTab" type="button" aria-pressed="true">从这台电脑导出</button><button class="btn" id="migrationImportTab" type="button" aria-pressed="false">导入到这台电脑</button></div><div id="migrationExportFlow"><p class="config-help">选好机器人，下载配置包。配置包含机器人凭证，只保存在自己控制的设备上。</p><div class="migration-selection-tools"><button class="btn" id="migrationSelectAll" type="button">全选可迁移机器人</button><button class="btn" id="migrationClear" type="button">清空选择</button><span id="migrationSelectedCount">已选 0 个</span></div><div id="migrationChoices"></div><button class="btn primary" id="exportMigration" type="button">下载所选机器人配置</button><details id="migrationStopDetails" class="connection-details"><summary>新电脑已导入？停用这台电脑</summary><p class="config-help">在新电脑导入并核对设置，保持停用。然后在这里停用所选机器人，再去新电脑启用并发送测试消息。若新电脑未接通，可在这台电脑重新启用。</p><label class="check-label"><input id="migrationTargetVerified" type="checkbox"> 新电脑已导入并核对配置</label><button class="btn" id="stopMigrated" type="button">停用这台电脑上的所选机器人</button></details></div><div id="migrationImportFlow" class="hidden"><p class="config-help">选择从旧电脑下载的配置包。机器人导入后先保持停用，核对文件夹和执行工具，再切换接收。</p><label for="migrationFile">机器人配置包</label><input id="migrationFile" type="file" accept=".json,application/json"><p id="migrationFileSummary" class="config-help"></p><label for="migrationTarget">导入后使用的工作文件夹</label><select class="input" id="migrationTarget"></select><button class="mini-link folder-add-link" id="migrationPickFolder" type="button">从本机选择文件夹…</button><details class="folder-fallback" id="migrationFolderFallback"><summary>手动输入路径</summary><div class="folder-entry-row"><input class="input" id="migrationFolderPath" placeholder="/Users/你的名字/工作文件夹" aria-label="本机文件夹路径"><button class="btn" id="migrationUseFolder" type="button">添加并选中</button></div></details><div id="migrationLegacyPassword" class="hidden"><label for="migrationImportPassword">旧加密包的迁移密码</label><input class="input" id="migrationImportPassword" type="password" autocomplete="off"></div><button class="btn primary" id="importMigration" type="button">导入并保持停用</button></div><div id="migrationFeedback" class="inline-feedback hidden" role="status"></div></section>
  <div id="groupsNotice" class="inline-feedback hidden" role="status" aria-live="polite"></div>
@@ -22,7 +22,7 @@
  <span id="appCount" class="hidden"></span>
  <dialog id="accountNameDialog" class="account-name-dialog" aria-labelledby="accountNameTitle"><h3 id="accountNameTitle">设置账号名称</h3><p>给这个飞书账号起个容易认出的名字。机器人和群配置不会改变。</p><form id="accountNameForm"><label for="accountNameInput">账号名称</label><input class="input" id="accountNameInput" maxlength="60" required placeholder="例如：工作飞书"><div id="accountNameFeedback" class="inline-feedback hidden" role="status"></div><div class="account-name-actions"><button class="btn" type="button" id="cancelAccountName">取消</button><button class="btn primary" type="submit">保存名称</button></div></form></dialog>
  <dialog id="accountRemoveDialog" class="account-name-dialog" aria-labelledby="accountRemoveTitle"><h3 id="accountRemoveTitle">移除飞书账号</h3><p id="accountRemoveDescription"></p><p>移除后，这些机器人会停止从飞书接收新消息，群连接也会停用。历史任务和文件保留，可在此页面恢复。飞书里的账号和机器人不会删除。</p><div class="account-name-actions"><button class="btn" type="button" id="cancelAccountRemove">取消</button><button class="btn primary" type="button" id="confirmAccountRemove">确认移除</button></div></dialog>
- <dialog id="exportConfigDialog" class="export-config-dialog" aria-labelledby="exportConfigTitle"><h3 id="exportConfigTitle">导出配置</h3><p id="exportConfigName"></p><div class="export-config-options"><button class="export-config-option" id="exportWithBot" type="button"><strong>带飞书机器人信息</strong><span>迁到另一台电脑继续用这个机器人。包含应用凭证、私聊名单和群绑定。</span></button><button class="export-config-option" id="exportWithoutBot" type="button"><strong>不带飞书机器人信息</strong><span>只复制助手的工作规则，给另一位机器人使用。不包含飞书凭证和群绑定。</span></button></div><div id="exportConfigFeedback" class="inline-feedback hidden" role="status"></div><div class="account-name-actions"><button class="btn" id="cancelExportConfig" type="button">取消</button></div></dialog>`;
+ <dialog id="exportConfigDialog" class="export-config-dialog" aria-labelledby="exportConfigTitle"><h3 id="exportConfigTitle">导出配置</h3><p id="exportConfigName"></p><div class="export-config-options"><button class="export-config-option" id="exportWithBot" type="button"><strong>带飞书机器人信息</strong><span>迁到另一台电脑继续用这个机器人。包含应用凭证、私聊名单、群绑定和绑定的技能。</span></button><button class="export-config-option" id="exportWithoutBot" type="button"><strong>不带飞书机器人信息</strong><span>只复制助手的工作规则和绑定的技能，给另一位机器人使用。不包含飞书凭证和群绑定。</span></button></div><div id="exportConfigFeedback" class="inline-feedback hidden" role="status"></div><div class="account-name-actions"><button class="btn" id="cancelExportConfig" type="button">取消</button></div></dialog>`;
  node('migrationTitle').textContent='导出与导入';
  node('migrationImportFlow').insertAdjacentHTML('afterbegin',`<div id="templateTargetRow" class="hidden"><label for="templateTargetBot">复制到哪位机器人</label><select class="input" id="templateTargetBot"></select><p class="config-help">只替换这位机器人的默认工作规则。飞书身份、允许私聊的人和群设置保持原样；执行工具沿用目标机器人。</p></div>`);
  node('migrationTarget').previousElementSibling.id='migrationTargetLabel';
@@ -70,20 +70,36 @@
   }catch(err){report(feedbackId,err.message,true);}});
  }
  function applicationOptions(selected){return '<option value="">请选择飞书应用</option>'+vm.catalog.apps.map(a=>`<option value="${safe(a.ref)}" ${a.ref===selected?'selected':''}>${safe(a.name)} · ${safe(a.app_id)}</option>`).join('');}
+ // Local patch: per-assistant model / reasoning effort. Lists come from each CLI.
+ function loadModels(backend){
+  if(vm.models[backend])return;
+  vm.models[backend]={models:[],efforts:[],loading:true};
+  api('/api/models?backend='+encodeURIComponent(backend)).then(r=>{vm.models[backend]=r;lists();}).catch(()=>{vm.models[backend]={models:[],efforts:[],failed:true};});
+ }
+ function modelSelects(a){
+  const backend=a.execution_backend||'codex';loadModels(backend);
+  const choice=vm.models[backend]||{models:[],efforts:[]};
+  const models=[...choice.models];if(a.model&&!models.some(m=>m.id===a.model))models.push({id:a.model,label:a.model});
+  const model=`<label title="不同任务可用不同模型：长期重复的数据类任务用便宜模型更省">模型 <select class="select bot-backend" data-model-app="${safe(a.ref)}" aria-label="${safe(a.name)}的模型"><option value="">默认</option>${models.map(m=>`<option value="${safe(m.id)}" ${m.id===a.model?'selected':''}>${safe(m.label)}</option>`).join('')}</select></label>`;
+  const effort=choice.efforts.length?`<label title="推理越低越快越省；复杂判断用高">推理 <select class="select bot-backend" data-effort-app="${safe(a.ref)}" aria-label="${safe(a.name)}的推理强度"><option value="">默认</option>${choice.efforts.map(e=>`<option value="${safe(e.id)}" ${e.id===a.reasoning_effort?'selected':''}>${safe(e.label)}</option>`).join('')}</select></label>`:'';
+  return model+effort;
+ }
  function lists(){
   window.dispatchEvent(new CustomEvent('bridge:feishu-connections',{detail:{
    ids:vm.catalog.managed_connection_ids||[...vm.catalog.apps.map(a=>a.connection_id),...vm.catalog.groups.map(g=>g.connection_id)],
    names:[...vm.catalog.apps.map(a=>a.name),...vm.catalog.groups.map(g=>g.name)].filter(Boolean)
   }}));
   const query=(node('botSearch')?.value||'').trim().toLocaleLowerCase();
+  const cli=node('botCliFilter')?.value||'';const cliOf=a=>['claude','gemini'].includes(a.execution_backend)?a.execution_backend:'codex';
+  const cliSel=node('botCliFilter');if(cliSel){const n={'':vm.catalog.apps.length,codex:0,claude:0,gemini:0};vm.catalog.apps.forEach(a=>n[cliOf(a)]++);const names={'':'全部',codex:'Codex',claude:'Claude Code',gemini:'agy'};Array.from(cliSel.options).forEach(o=>{const t=`${names[o.value]} · ${n[o.value]}`;if(o.textContent!==t)o.textContent=t;});}
   const accounts=new Map();
   vm.catalog.apps.forEach((a,i)=>{const id=a.account_id||'unverified:'+a.ref;if(!accounts.has(id))accounts.set(id,{id,verified:a.account_verified,name:a.account_name||'',apps:[],groups:[]});accounts.get(id).apps.push({value:a,index:i});});
   vm.catalog.groups.forEach((g,i)=>{const a=app(g.app_ref),account=accounts.get(a?.account_id||'unverified:'+g.app_ref);if(account)account.groups.push({value:g,index:i});});
   const accountHtml=Array.from(accounts.values()).sort((a,b)=>Number(b.verified)-Number(a.verified)||a.id.localeCompare(b.id)).map(account=>{
    const title=safe(account.name||(account.verified?account.apps[0].value.name+' 所在账号':account.apps[0].value.name+' 的账号待确认'));
-   const visibleApps=account.apps.filter(({value:a})=>!query||account.name.toLocaleLowerCase().includes(query)||a.name.toLocaleLowerCase().includes(query));
-   if(query&&!visibleApps.length)return '';
-  const bots=visibleApps.map(({value:a,index:i})=>{const status=botStatus(a);return `<div class="account-item account-bot"><div class="account-item-main"><strong>${safe(a.name)}</strong><span class="status ${status.tone}">${safe(status.label)}</span></div><p class="bot-folder" title="${safe(a.project_path||'')}">工作文件夹：${safe(a.project_name||'未设置')}</p><div class="account-bot-actions"><label>任务执行 <select class="select bot-backend" data-backend-app="${safe(a.ref)}" aria-label="${safe(a.name)}的任务执行工具"><option value="codex" ${a.execution_backend==='claude'?'':'selected'}>Codex CLI · GPT</option><option value="claude" ${a.execution_backend==='claude'?'selected':''}>Claude Code CLI</option></select></label><div class="account-bot-buttons"><button class="btn ghost" data-edit-app="${i}">设置</button><button class="btn ghost" data-export-bot="${safe(a.ref)}" ${a.migration_supported?'':'disabled title="此类助手需要单独迁移管理记录"'}>导出配置</button><button class="btn ghost" data-toggle-bot="${safe(a.ref)}">${a.enabled?'停用':'重新启用'}</button><button class="btn ghost" data-delete-bot="${safe(a.ref)}">删除</button></div></div>${vm.botToDelete===a.ref?`<div class="bot-disable-confirm" role="group" aria-label="确认删除${safe(a.name)}"><p>删除后，这个机器人不再接收飞书消息，它的群连接也会停用。历史任务和工作文件夹保留，可在下方「已删除的机器人」恢复；飞书里的应用不会被删除。</p><div><button class="btn" data-cancel-delete-bot="${safe(a.ref)}">取消</button><button class="btn primary" data-confirm-delete-bot="${safe(a.ref)}">确认删除</button></div></div>`:''}${vm.botToDisable===a.ref&&a.enabled?`<div class="bot-disable-confirm" role="group" aria-label="确认停用${safe(a.name)}"><p>停用后，这个机器人将停止接收飞书消息；已有任务和记录保留。正在处理的任务不会取消，停用期间暂不回传结果。</p><div><button class="btn" data-cancel-disable-bot="${safe(a.ref)}">取消</button><button class="btn primary" data-confirm-disable-bot="${safe(a.ref)}">确认停用</button></div></div>`:''}</div>`;}).join('');
+   const visibleApps=account.apps.filter(({value:a})=>(!cli||cliOf(a)===cli)&&(!query||account.name.toLocaleLowerCase().includes(query)||a.name.toLocaleLowerCase().includes(query)));
+   if((query||cli)&&!visibleApps.length)return '';
+  const bots=visibleApps.map(({value:a,index:i})=>{const status=botStatus(a);return `<div class="account-item account-bot"><div class="account-item-main"><strong>${safe(a.name)}</strong><span class="status ${status.tone}">${safe(status.label)}</span></div><p class="bot-folder" title="${safe(a.project_path||'')}">工作文件夹：${safe(a.project_name||'未设置')}</p><div class="account-bot-actions"><div class="bot-run"><label>任务执行 <select class="select bot-backend" data-backend-app="${safe(a.ref)}" aria-label="${safe(a.name)}的任务执行工具"><option value="codex" ${['claude','gemini'].includes(a.execution_backend)?'':'selected'}>Codex · GPT</option><option value="claude" ${a.execution_backend==='claude'?'selected':''}>Claude Code</option><option value="gemini" ${a.execution_backend==='gemini'?'selected':''}>agy</option></select></label>${modelSelects(a)}</div><div class="account-bot-buttons"><button class="btn ghost" data-edit-app="${i}">设置</button><button class="btn ghost" data-skills-bot="${safe(a.ref)}" title="技能绑定在助手身上，切换执行工具后照样可用">技能${(a.skills||[]).length?` · ${(a.skills||[]).length}`:''}</button><button class="btn ghost" data-export-bot="${safe(a.ref)}" ${a.migration_supported?'':'disabled title="此类助手需要单独迁移管理记录"'}>导出配置</button><button class="btn ghost" data-toggle-bot="${safe(a.ref)}">${a.enabled?'停用':'重新启用'}</button><button class="btn ghost" data-delete-bot="${safe(a.ref)}">删除</button></div></div>${vm.botToDelete===a.ref?`<div class="bot-disable-confirm" role="group" aria-label="确认删除${safe(a.name)}"><p>删除后，这个机器人不再接收飞书消息，它的群连接也会停用。历史任务和工作文件夹保留，可在下方「已删除的机器人」恢复；飞书里的应用不会被删除。</p><div><button class="btn" data-cancel-delete-bot="${safe(a.ref)}">取消</button><button class="btn primary" data-confirm-delete-bot="${safe(a.ref)}">确认删除</button></div></div>`:''}${vm.botToDisable===a.ref&&a.enabled?`<div class="bot-disable-confirm" role="group" aria-label="确认停用${safe(a.name)}"><p>停用后，这个机器人将停止接收飞书消息；已有任务和记录保留。正在处理的任务不会取消，停用期间暂不回传结果。</p><div><button class="btn" data-cancel-disable-bot="${safe(a.ref)}">取消</button><button class="btn primary" data-confirm-disable-bot="${safe(a.ref)}">确认停用</button></div></div>`:''}</div>`;}).join('');
    const chats=new Map();
    account.groups.forEach(route=>{const id=route.value.chat_id;if(!chats.has(id))chats.set(id,[]);chats.get(id).push(route);});
    const groups=Array.from(chats.values()).map(routes=>{
@@ -93,7 +109,7 @@
     return `<div class="account-item"><div class="account-item-main"><strong>${safe(name)}</strong><span class="status ${enabled===routes.length?'done':'wait'}">${enabled===routes.length?'已启用':enabled?'部分停用':'已停用'}</span></div><p>${routes.length} 个机器人</p>${detail}</div>`;
    }).join('')||'<p class="account-empty">这个账号还没有接入群。</p>';
    return `<section class="account-card"><div class="account-heading"><div><h3>${title}</h3><div class="account-heading-actions"><button class="mini-link" data-name-account="${safe(account.id)}">${account.name?'修改名称':'设置名称'}</button><button class="mini-link account-remove-link" data-remove-account="${safe(account.id)}">移除账号</button></div></div><span>${account.apps.length} 个机器人 · ${chats.size} 个群</span></div><div class="account-column account-bot-column"><h4>机器人</h4><div class="account-bot-list">${bots}</div></div><details class="account-groups" data-account-groups="${safe(account.id)}"><summary>群 · ${chats.size}</summary><div class="account-group-list">${groups}</div></details></section>`;
-  }).join('')||(query?'<section class="empty-card"><h2>没有找到匹配的机器人</h2><p>换个名称试试。</p></section>':'<section class="empty-card"><h2>还没有接入机器人</h2><p>可以在上方创建助手，或接入已有机器人。</p></section>');
+  }).join('')||(query||cli?`<section class="empty-card"><h2>没有找到匹配的机器人</h2><p>${cli?'换个 CLI 或名称试试。':'换个名称试试。'}</p></section>`:'<section class="empty-card"><h2>还没有接入机器人</h2><p>可以在上方创建助手，或接入已有机器人。</p></section>');
   const archived=vm.catalog.archived_accounts||[];
   const archivedHtml=archived.length?`<details id="archivedAccounts" class="archived-accounts"><summary>已移除的账号（${archived.length}）</summary>${archived.map(a=>`<div class="archived-account"><div><strong>${safe(a.name)}</strong><p>${a.app_count} 个机器人 · ${a.group_count} 条群连接</p></div><button class="btn ghost" data-restore-account="${safe(a.account_id)}" ${a.state==='removed'?'':'disabled'}>${a.state==='removed'?'恢复账号':'处理中'}</button></div>`).join('')}</details>`:'';
   const removedBots=vm.catalog.removed_apps||[];
@@ -233,7 +249,8 @@
   <div class="wx-group"><label class="wx-group-title" for="applicationPrompt">${shared?'业务 Prompt':'私聊 Prompt'}</label><textarea id="applicationPrompt" rows="9" spellcheck="false">${safe(a.prompt_template)}</textarea></div>
   ${a.self_update_rule?`<div class="wx-group"><span class="wx-group-title">在对话中更新的规则</span><p class="wx-text">${safe(a.self_update_rule)}</p></div>`:''}
   <textarea id="applicationUsers" hidden>${safe(a.allowed_open_ids.join('\n'))}</textarea>
-  <div id="applicationFeedback" class="inline-feedback hidden" role="status" aria-live="polite"></div></form>`;
+  <div id="applicationFeedback" class="inline-feedback hidden" role="status" aria-live="polite"></div></form><div id="appMemories"></div>`;
+  if(a.ref&&window.renderPersonalMemories)window.renderPersonalMemories(node('appMemories'),a.ref);
   const showFolder=()=>{const p=state.projects.find(x=>x.id===node('applicationProject').value);node('applicationFolder').textContent=p?.name||'未设置';node('applicationFolder').title=p?.path||'';};showFolder();
   node('applicationPickFolder').onclick=()=>operation(async()=>{try{
    const result=await api('/api/projects/pick',{method:'POST',body:JSON.stringify({project_id:node('applicationProject').value})});
@@ -298,6 +315,11 @@
    return true;
   }catch(e){report(feedbackId,e.message,true);return false;}finally{vm.busy=false;}
  }
+ function openSkills(ref){const a=app(ref);if(!a)return;
+  SkillPicker.open({name:a.name,selected:a.skills||[],save:async items=>{
+   const cur=app(ref);const r=await api('/api/feishu/apps/skills',{method:'POST',body:JSON.stringify({app_ref:cur.ref,revision:cur.revision,skills:items})});
+   vm.catalog=await api('/api/feishu/catalog');lists();
+   report('groupsNotice',r.skills.length?`「${a.name}」已绑定 ${r.skills.length} 个技能，新任务起生效，不受执行工具切换影响。`:`「${a.name}」已不绑定技能。`);}});}
  function closeExportDialog(){node('exportConfigDialog').close();vm.exportRef=null;}
  node('cancelExportConfig').onclick=closeExportDialog;
  node('exportConfigDialog').addEventListener('close',()=>{vm.exportRef=null;report('exportConfigFeedback');});
@@ -312,6 +334,7 @@
   if(success){closeExportDialog();report('groupsNotice',`「${a.name}」的助手配置已下载，不包含飞书机器人信息。`);}
  };
  area.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.skillsBot!==undefined){openSkills(b.dataset.skillsBot);return;}
   if(b.dataset.exportBot!==undefined){const a=app(b.dataset.exportBot);if(a&&a.migration_supported){vm.exportRef=a.ref;node('exportConfigName').textContent=`${a.name}：选择要下载的内容`;report('exportConfigFeedback');node('exportConfigDialog').showModal();node('cancelExportConfig').focus();}return;}
   if(b.dataset.toggleBot!==undefined){const a=app(b.dataset.toggleBot);if(!a)return;if(a.enabled){vm.botToDisable=a.ref;lists();area.querySelector('[data-confirm-disable-bot="'+CSS.escape(a.ref)+'"]')?.focus();}else toggleBot(a.ref,true);return;}
   if(b.dataset.cancelDisableBot!==undefined){vm.botToDisable=null;lists();return;}
@@ -322,6 +345,19 @@
   if(b.dataset.confirmDisableBot!==undefined){toggleBot(b.dataset.confirmDisableBot,false);return;}
   if(b.dataset.editGroup!==undefined)groupEditor(vm.catalog.groups[Number(b.dataset.editGroup)]);if(b.dataset.editApp!==undefined)applicationEditor(vm.catalog.apps[Number(b.dataset.editApp)]);if(b.dataset.nameAccount!==undefined){vm.accountId=b.dataset.nameAccount;const a=vm.catalog.apps.find(x=>x.account_id===vm.accountId);node('accountNameInput').value=a?.account_name||'';report('accountNameFeedback');node('accountNameDialog').showModal();node('accountNameInput').focus();}if(b.dataset.removeAccount!==undefined){const apps=vm.catalog.apps.filter(a=>a.account_id===b.dataset.removeAccount);if(!apps.length)return;const name=apps[0].account_name||apps[0].name+' 所在账号';vm.accountToRemove={account_id:b.dataset.removeAccount,expected:apps.map(a=>({ref:a.ref,revision:a.revision}))};node('accountRemoveDescription').textContent=`从 Bridge 移除「${name}」及其 ${apps.length} 个机器人、${vm.catalog.groups.filter(g=>apps.some(a=>a.ref===g.app_ref)).length} 条群连接？`;node('accountRemoveDialog').showModal();node('cancelAccountRemove').focus();}if(b.dataset.restoreAccount!==undefined){operation(async()=>{try{vm.catalog=await api('/api/feishu/accounts/restore',{method:'POST',body:JSON.stringify({account_id:b.dataset.restoreAccount})});lists();window.dispatchEvent(new CustomEvent('bridge:assistants-changed'));report('groupsNotice','账号已恢复，机器人正在重新连接飞书。');}catch(err){report('groupsNotice',err.message,true);}});}});
  area.addEventListener('change',async e=>{
+  const run=e.target.closest('select[data-model-app],select[data-effort-app]');
+  if(run&&!vm.busy){
+   const a=app(run.dataset.modelApp||run.dataset.effortApp);if(!a)return;
+   const card=run.closest('.bot-run');
+   const model=card.querySelector('[data-model-app]')?.value||'';const effort=card.querySelector('[data-effort-app]')?.value||'';
+   vm.busy=true;run.disabled=true;
+   try{
+    vm.catalog=await api('/api/feishu/apps/model',{method:'POST',body:JSON.stringify({app_ref:a.ref,revision:a.revision,model,reasoning_effort:effort})});
+    lists();report('groupsNotice',`「${a.name}」的新任务将使用${model?'「'+(card.querySelector('[data-model-app]').selectedOptions[0]?.textContent||model)+'」':'默认模型'}${effort?'，推理强度'+({low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高'}[effort]||effort):''}；正在执行的任务不受影响。`);
+   }catch(err){lists();report('groupsNotice',err.message,true);}
+   finally{vm.busy=false;}
+   return;
+  }
   const select=e.target.closest('select[data-backend-app]');
   if(!select||vm.busy)return;
   const a=app(select.dataset.backendApp);if(!a)return;
@@ -330,11 +366,11 @@
   vm.busy=true;select.disabled=true;report('groupsNotice','正在切换执行工具…');
   try{
    vm.catalog=await api('/api/feishu/apps/backend',{method:'POST',body:JSON.stringify({app_ref:a.ref,revision:a.revision,execution_backend:select.value})});
-   lists();report('groupsNotice',`「${a.name}」已切换。新任务使用${select.value==='claude'?' Claude Code CLI':' Codex CLI'}；已经开始的任务继续按原工具执行。`);
+   lists();report('groupsNotice',`「${a.name}」已切换。新任务使用${select.value==='claude'?' Claude Code CLI':select.value==='gemini'?' agy CLI':' Codex CLI'}；已经开始的任务继续按原工具执行。`);
   }catch(err){select.value=original;report('groupsNotice',err.message,true);}
   finally{vm.busy=false;select.disabled=false;}
  });
- node('botSearch').oninput=lists;
+ node('botSearch').oninput=lists; node('botCliFilter').onchange=lists;
  const migrationMode=mode=>{const exporting=mode==='export';node('migrationExportFlow').classList.toggle('hidden',!exporting);node('migrationImportFlow').classList.toggle('hidden',exporting);for(const [id,active] of [['migrationExportTab',exporting],['migrationImportTab',!exporting]]){node(id).classList.toggle('active',active);node(id).setAttribute('aria-pressed',String(active));}report('migrationFeedback');};
  function renderExportChoices(selectedRef){
   node('migrationChoices').innerHTML=vm.catalog.apps.map(a=>`<label class="check-label"><input type="checkbox" name="migrationChoice" class="migration-choice" value="${safe(a.ref)}" ${a.migration_supported?'':'disabled'} ${a.ref===selectedRef&&a.migration_supported?'checked':''}> ${safe(a.account_name||'未命名账号')} · ${safe(a.name)}${a.migration_supported?'':'（需单独迁移管理记录）'}</label>`).join('')||'<p>尚无可导出的机器人。</p>';
@@ -368,7 +404,7 @@
    const bundle=JSON.parse(await file.text());legacy=bundle.format==='codex-bridge-feishu-migration'&&bundle.version===1;
    if(bundle.format==='codex-bridge-assistant-template'&&bundle.version===1&&bundle.assistant){
     vm.importKind='template';const a=bundle.assistant;
-    node('migrationFileSummary').textContent=`助手配置：${a.name||'未命名'}。原工作文件夹：${a.workspace_hint||'未设置'}；原执行工具：${a.backend==='claude'?'Claude Code CLI':'Codex CLI'}。`;
+    node('migrationFileSummary').textContent=`助手配置：${a.name||'未命名'}。原工作文件夹：${a.workspace_hint||'未设置'}；原执行工具：${a.backend==='claude'?'Claude Code CLI':a.backend==='gemini'?'agy CLI':'Codex CLI'}。`;
    }else if(bundle.format==='codex-bridge-feishu-migration'&&Array.isArray(bundle.apps)){
     vm.importKind='migration';node('migrationFileSummary').textContent=legacy?'旧版加密包：导入时需填写原密码。':`包含 ${bundle.apps.length} 个机器人：${bundle.apps.map(a=>a.name).join('、')}`;
    }else node('migrationFileSummary').textContent='文件内容无法识别。';
@@ -404,7 +440,7 @@
    const copied=vm.importKind==='template';
    node('migrationImportPassword').value='';node('migrationFile').value='';node('migrationFileSummary').textContent='';node('migrationLegacyPassword').classList.add('hidden');await refreshCatalog();
    vm.importKind=null;node('templateTargetRow').classList.add('hidden');
-   report('migrationFeedback',copied?`「${result.name}」已用上这份配置。飞书身份和群设置没变；任务仍由原来的 ${result.execution_backend==='claude'?'Claude Code CLI':'Codex CLI'} 执行。`:`已导入 ${result.created.length} 个机器人，均保持停用。请核对工作文件夹与执行工具后再启用。`);
+   report('migrationFeedback',copied?`「${result.name}」已用上这份配置。飞书身份和群设置没变；任务仍由原来的 ${result.execution_backend==='claude'?'Claude Code CLI':result.execution_backend==='gemini'?'agy CLI':'Codex CLI'} 执行。`:`已导入 ${result.created.length} 个机器人，均保持停用。请核对工作文件夹与执行工具后再启用。`);
   }catch(e){report('migrationFeedback',e.message,true);}finally{vm.busy=false;}
  };
  node('stopMigrated').onclick=async()=>{if(vm.busy)return;

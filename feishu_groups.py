@@ -306,10 +306,13 @@ class GroupSettings:
             item.update(ref=ref, name=value.get('app_name') or value.get('bot_name') or value['app_id'],
                         revision=revision(value),
                         self_update_rule=rules_text(value),
+                        skills=[n for n in (value.get('skills') or []) if isinstance(n, str)],
                         migration_supported=not (value.get('assistant_manager') or value.get('task_dispatcher')))
             try:
                 connection = self.store.connection(value['connection_id'])
                 item['execution_backend'] = connection['execution_backend']
+                item['model'] = connection.get('model') or ''
+                item['reasoning_effort'] = connection.get('reasoning_effort') or ''
                 project = self.store.project(connection['project_id'])
                 item['project_id'], item['project_name'], item['project_path'] = project['id'], project['name'], project['path']
             except (BridgeError, KeyError):
@@ -350,7 +353,7 @@ class GroupSettings:
                                        'state': record['state']}
                                       for account_id, record in self.account_archives().items()],
                 'removed_apps': self.removed_apps(),
-                'execution_cli': {'name': '按机器人选择', 'options': ['codex', 'claude']},
+                'execution_cli': {'name': '按机器人选择', 'options': ['codex', 'claude', 'gemini']},
                 'capabilities': {'group_topics': True}}
 
     def connection(self, value, project_id, name, old_id=None):
@@ -365,14 +368,21 @@ class GroupSettings:
         created = self.store.create_connection(name[:60], project_id)['id']
         original = value.get('connection_id')
         if original:
-            backend = self.store.connection(original)['execution_backend']
-            self.store.set_execution_backend([created], backend)
+            self.store.copy_run_settings(original, created)
         return created
 
     def set_app_backend(self, data):
         if not isinstance(data, dict) or set(data) != {'app_ref', 'revision', 'execution_backend'}:
             raise BridgeError(400, 'invalid_request', '切换执行工具的请求无效')
         ref = data['app_ref']
+        if data['execution_backend'] == 'gemini':
+            from gemini_runtime import check_ready
+            try:
+                ready = check_ready(Path(self.store.db_path).parent)
+            except Exception:
+                ready = False
+            if not ready:
+                raise BridgeError(503, 'gemini_unavailable', 'agy CLI 暂时无法执行，请检查本机安装与 Google 账号登录（终端运行 agy 登录）；机器人仍使用原工具。')
         if data['execution_backend'] == 'claude':
             from claude_runtime import ClaudeIdentityRequired, run_structured
             directory = Path(self.store.db_path).parent
@@ -401,6 +411,24 @@ class GroupSettings:
                 if own & used:
                     raise BridgeError(409, 'shared_connection', '这个机器人与其他机器人共用连接，请先分开连接')
             self.store.set_execution_backend(own, data['execution_backend'])
+            return self.catalog()
+
+    def _own_connections(self, ref, value):
+        own = {value.get('connection_id')} | {r['connection_id'] for r in group_routes(value)}
+        own.discard(None)
+        return own
+
+    def set_app_model(self, data):
+        """Local patch: per-assistant model / reasoning effort for its private chat and groups."""
+        if (not isinstance(data, dict) or set(data) != {'app_ref', 'revision', 'model', 'reasoning_effort'}
+                or not isinstance(data['model'], str) or not isinstance(data['reasoning_effort'], str)):
+            raise BridgeError(400, 'invalid_request', '设置模型的请求无效')
+        with CONFIG_LOCK:
+            _, path, _ = self.resolve(data['app_ref'])
+            value = load(path)
+            self._expected(value, data)
+            self.store.set_run_settings(self._own_connections(data['app_ref'], value),
+                                        data['model'], data['reasoning_effort'])
             return self.catalog()
 
     def set_app_enabled(self, data):
@@ -665,6 +693,13 @@ class GroupSettings:
         if path == '/api/feishu/accounts/remove' and method == 'POST':return self.remove_account(data)
         if path == '/api/feishu/accounts/restore' and method == 'POST':return self.restore_account(data)
         if path == '/api/feishu/apps/backend' and method == 'POST':return self.set_app_backend(data)
+        if path == '/api/feishu/apps/model' and method == 'POST':return self.set_app_model(data)
+        if path == '/api/feishu/skills' and method == 'GET':
+            from assistant_skills import catalog as skill_catalog
+            return skill_catalog(self)
+        if path == '/api/feishu/apps/skills' and method == 'POST':
+            from assistant_skills import set_assistant_skills
+            return set_assistant_skills(self, data)
         if path == '/api/feishu/apps/enabled' and method == 'POST':return self.set_app_enabled(data)
         if path == '/api/feishu/apps/remove' and method == 'POST':return self.remove_app(data)
         if path == '/api/feishu/apps/restore' and method == 'POST':return self.restore_app(data)

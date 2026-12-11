@@ -88,6 +88,44 @@ class RuleItemTests(unittest.TestCase):
         self.assertFalse(retry['updated'])
         self.assertEqual(retry['results'], result['results'])
 
+    def test_same_message_can_refine_its_rule_within_ttl_but_not_after(self):
+        # Regression: an assistant added a rule, a review found gaps, and the follow-up
+        # --replace from the same request was rejected as a conflict.
+        self.receive('om_rule_f1', '记住：短新闻也能写成资讯')
+        first = [{'op': 'add', 'text': '短新闻也能写成资讯。'}]
+        self.assertEqual(self.ops('om_rule_f1', first)['results'], [{'op': 'add', 'id': 1}])
+        refine = [{'op': 'replace', 'id': 1, 'text': '短新闻也能写成资讯，查不到的不补。'}]
+        result = self.ops('om_rule_f1', refine)
+        self.assertTrue(result['updated'])
+        self.assertFalse(result['already_applied'])
+        self.assertEqual([i['text'] for i in self.saved()['rule_items']], ['短新闻也能写成资讯，查不到的不补。'])
+        # Network retries of either call stay idempotent and never re-add.
+        self.assertTrue(self.ops('om_rule_f1', first)['already_applied'])
+        self.assertTrue(self.ops('om_rule_f1', refine)['already_applied'])
+        self.assertEqual(len(self.saved()['rule_items']), 1)
+        receipt = self.saved()['self_update_receipts']['om_rule_f1']
+        self.assertEqual(len(receipt['hashes']), 2)
+        self.assertTrue(receipt['updated'])
+        import time
+        from assistant_self_update import UPDATE_AUTH_TTL_SECONDS
+        with self.inbox.db() as db:
+            db.execute('UPDATE inbound SET created_at=? WHERE message_id=?',
+                       (time.time() - UPDATE_AUTH_TTL_SECONDS - 1, 'om_rule_f1'))
+        with self.assertRaises(BridgeError) as error:
+            self.ops('om_rule_f1', [{'op': 'remove', 'id': 1}])
+        self.assertEqual(error.exception.code, 'self_update_conflict')
+        self.assertEqual(len(self.saved()['rule_items']), 1)
+        self.assertTrue(self.ops('om_rule_f1', refine)['already_applied'])
+
+    def test_legacy_string_receipt_stays_read_only_for_items(self):
+        self.receive('om_rule_legacy', '记住：周报先写结论')
+        config = self.saved()
+        config.setdefault('self_update_receipts', {})['om_rule_legacy'] = 'a' * 64
+        atomic_write(self.path, config)
+        with self.assertRaises(BridgeError) as error:
+            self.ops('om_rule_legacy', [{'op': 'add', 'text': '周报先写结论。'}])
+        self.assertEqual(error.exception.code, 'self_update_conflict')
+
     def test_direct_group_edit_across_authors_and_atomic_batch(self):
         self.receive('om_rule_a1', '记住：表格只列关键数字')
         self.ops('om_rule_a1', [{'op': 'add', 'text': '表格只列关键数字。'}])
@@ -172,8 +210,16 @@ class RuleItemTests(unittest.TestCase):
         self.assertTrue(result['rules'][1]['mine'])
         self.assertTrue(self.ops('om_rule_l2', [{'op': 'add', 'text': '回复尽量简短。'}],
                                  sender='ou_other')['already_applied'])
+        # A follow-up change from the same request is allowed within the entry's 24h window.
+        self.assertTrue(self.ops('om_rule_l2', [{'op': 'add', 'text': '换成另一条规则。'}],
+                                 sender='ou_other')['updated'])
+        import time
+        from assistant_self_update import UPDATE_AUTH_TTL_SECONDS
+        with self.inbox.db() as db:
+            db.execute('UPDATE inbound SET created_at=? WHERE message_id=?',
+                       (time.time() - UPDATE_AUTH_TTL_SECONDS - 1, 'om_rule_l2'))
         with self.assertRaises(BridgeError):
-            self.ops('om_rule_l2', [{'op': 'add', 'text': '换成另一条规则。'}], sender='ou_other')
+            self.ops('om_rule_l2', [{'op': 'add', 'text': '过期后再换一条。'}], sender='ou_other')
 
     def test_private_chat_is_owner_only_and_legacy_assistants_keep_paragraph_mode(self):
         self.receive('om_rule_p1', '记住：用中文回答', sender='ou_owner', group=False)

@@ -241,6 +241,16 @@ class TopicTests(unittest.TestCase):
   helper=[x for x in self.sent if x['app']==self.configs[self.f.a['id']]['app_id']];self.assertTrue(helper);self.assertTrue(all(x.get('chat')=='oc_shared' and x.get('mode')=='group' for x in self.sent))
   with self.assertRaises(BridgeError):self.c.topics.answer(child_session,{'question_id':q['question_id'],'answer':'越权改写'})
   with self.assertRaises(BridgeError):self.c.topics.say(child_session,{'request_id':'discussion-1','text':'同编号不同内容'})
+ def test_reconcile_only_looks_up_calls_that_can_emit(self):
+  task,topic=self.start();session,_=self.session(task)
+  out=self.c.call(session,{'request_id':'topic-reconcile-1','requests':[{'assistant_id':self.f.a['id'],'message':'核实资料'}]})
+  self.engine.tick();child=self.c.result(session,out['batch_id'])['results'][0]['task_id']
+  looked=[];real=self.c.topics.task_topic
+  self.c.topics.task_topic=lambda t:(looked.append(t),real(t))[1]
+  self.store.set_task(child,'已完成');self.c.topics.reconcile();self.assertEqual(looked,[])
+  self.store.set_task(child,'失败');self.c.topics.reconcile();self.assertEqual(looked,[task])
+  with self.store.db() as db:keys=[r[0] for r in db.execute('SELECT event_key FROM group_discussions WHERE task_id=?',(child,))]
+  self.assertIn('state:失败',keys)
  def test_wait_returns_question_immediately_and_cli_can_answer(self):
   task,_=self.start();session,context=self.session(task)
   out=self.c.call(session,{'request_id':'topic-delegate-1','requests':[{'assistant_id':self.f.a['id'],'message':'核实资料'}]});self.engine.tick()

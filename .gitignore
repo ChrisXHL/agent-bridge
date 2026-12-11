@@ -32,3 +32,5 @@ credentials.json
 .repair-backup-*/
 .repair-*.bak-*
 .diagnostics/
+*.bak-*
+*.bak

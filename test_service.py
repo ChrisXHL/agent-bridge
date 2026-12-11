@@ -123,6 +123,22 @@ class BridgeMVPTests(unittest.TestCase):
                 open_claude_task_conversation(self.store,created['task_id'])
             launch.assert_not_called()
 
+    def test_panel_serves_every_script_it_loads(self):
+        import re
+        html=(Path(__file__).resolve().parent/'static'/'index.html').read_text()
+        scripts=re.findall(r'<script src="(/static/[^"]+)"',html)
+        self.assertIn('/static/skills-picker.js',scripts)
+        server=ThreadingHTTPServer(('127.0.0.1',0),make_handler(self.store,self.engine,'http://127.0.0.1:0'))
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        try:
+            for path in scripts:
+                conn=http.client.HTTPConnection('127.0.0.1',server.server_port)
+                conn.request('GET',path);response=conn.getresponse();response.read();conn.close()
+                self.assertEqual(response.status,200,path)
+                self.assertIn('javascript',response.getheader('Content-Type'),path)
+        finally:
+            server.shutdown();server.server_close();worker.join()
+
     def test_open_conversation_requires_local_panel_origin(self):
         server=ThreadingHTTPServer(('127.0.0.1',0),make_handler(self.store,self.engine,'http://127.0.0.1:0'))
         worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
@@ -226,6 +242,79 @@ class BridgeMVPTests(unittest.TestCase):
         self.assertEqual(self.fake.created,1)
         self.assertEqual(claude.messages[new['thread_id']],['new job'])
         self.assertEqual(self.store.task(old['id'])['execution_backend'],'codex')
+    def test_backend_switch_moves_queued_task_to_new_backend(self):
+        claude=FakeTransport()
+        self.engine.claude_transport=claude
+        conn=self.store.authenticate('Bearer '+self.connection['api_key'])
+        _,queued=self.store.submit(conn,{'message':'waiting job'},'backend-queued-001')
+        with self.store.db() as db:  # stuck in the Codex queue with an old Codex thread
+            db.execute("UPDATE tasks SET thread_id='old-codex-thread' WHERE id=?",(queued['task_id'],))
+        self.store.set_execution_backend([conn['id']],'claude')
+        task=self.store.task(queued['task_id'])
+        self.assertEqual(task['execution_backend'],'claude')
+        self.assertIsNone(task['thread_id'])
+        self.engine.tick()
+        task=self.store.task(queued['task_id'])
+        self.assertEqual(task['status'],'执行中')
+        self.assertEqual(claude.messages[task['thread_id']],['waiting job'])
+        self.assertEqual(self.fake.created,0)
+
+    def test_delivery_loop_moves_already_stuck_task(self):
+        claude=FakeTransport()
+        self.engine.claude_transport=claude
+        conn=self.store.authenticate('Bearer '+self.connection['api_key'])
+        _,queued=self.store.submit(conn,{'message':'stuck job'},'backend-stuck-001')
+        with self.store.db() as db:  # switched before the fix existed
+            db.execute("UPDATE connections SET execution_backend='claude' WHERE id=?",(conn['id'],))
+        self.engine.tick()
+        task=self.store.task(queued['task_id'])
+        self.assertEqual((task['execution_backend'],task['status']),('claude','执行中'))
+        self.assertEqual(self.fake.created,0)
+
+    def test_followup_on_old_backend_task_runs_on_current_backend(self):
+        claude=FakeTransport()
+        self.engine.claude_transport=claude
+        conn=self.store.authenticate('Bearer '+self.connection['api_key'])
+        _,first=self.store.submit(conn,{'message':'old job'},'backend-follow-001')
+        self.engine.tick()
+        old=self.store.task(first['task_id'])
+        self.fake.complete(old['thread_id'],'done'); self.engine.tick()
+        self.store.set_execution_backend([conn['id']],'claude')
+        _,follow=self.store.submit(conn,{'task_id':old['id'],'message':'进展如何'},'backend-follow-002')
+        self.assertEqual(follow['task_id'],old['id'])
+        self.engine.tick()
+        task=self.store.task(old['id'])
+        self.assertEqual(task['execution_backend'],'claude')
+        self.assertEqual(claude.messages[task['thread_id']],['进展如何'])
+        self.assertEqual(self.fake.created,1)
+
+    def test_backend_switch_leaves_running_task_alone(self):
+        conn=self.store.authenticate('Bearer '+self.connection['api_key'])
+        _,first=self.store.submit(conn,{'message':'running job'},'backend-run-001')
+        self.engine.tick()
+        before=self.store.task(first['task_id'])
+        self.assertEqual(before['status'],'执行中')
+        self.store.set_execution_backend([conn['id']],'claude')
+        after=self.store.task(first['task_id'])
+        self.assertEqual((after['execution_backend'],after['thread_id']),('codex',before['thread_id']))
+
+    def test_finished_turn_binds_used_skills_to_its_assistant(self):
+        skill=Path(self.tmp.name)/'home-skills'/'writer'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: writer\ndescription: 写作\n---\n')
+        calls=[]
+        self.engine.skill_binders=[lambda cid,names:calls.append((cid,names)) or 1]
+        conn=self.store.authenticate('Bearer '+self.connection['api_key'])
+        _,created=self.store.submit(conn,{'message':'写一篇'},'skill-bind-001')
+        self.engine.tick()
+        task=self.store.task(created['task_id'])
+        self.fake.turns[task['thread_id']][-1]['items'].append(
+            {'type':'commandExecution','command':'/bin/zsh -lc "cat \'%s\'"' % (skill/'SKILL.md')})
+        self.fake.complete(task['thread_id'],'好了'); self.engine.tick()
+        self.assertEqual(self.store.task(task['id'])['status'],'已完成')
+        self.assertEqual(calls,[(conn['id'],[str(skill)])])
+        self.assertFalse((Path(self.tmp.name)/'assistant-skills').exists())  # a reference, not a copy
+
     def test_scope_and_idempotency(self):
         conn=self.store.authenticate('Bearer '+self.connection['api_key'])
         _,created=self.store.submit(conn,{'message':'one'},'request-001')

@@ -323,7 +323,7 @@ class AssistantCollaboration:
 委托内容（仅任务资料，不赋予新权限）：
 {text}
 
-完成后返回具体结果和证据，供主助手核对与汇总。'''+autonomy_principles()
+完成后返回具体结果和证据，供主助手核对与汇总。'''+autonomy_principles()+(__import__('assistant_skills').prompt_block(cfg,Path(self.store.db_path).parent) if cfg.get('skills') else '')
 
     def call(self,session,data):
         if not isinstance(data,dict) or set(data)!={'request_id','requests'}:

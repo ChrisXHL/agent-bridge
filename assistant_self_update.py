@@ -164,7 +164,7 @@ def instruction(config, config_path, message_id, sender_id, chat_type, chat_id, 
             "核对工具返回的规则内容。成功就直接回复“规则已更新”及改动内容。"
             "如果保存确实失败，明确告知规则未更新和具体原因。"
             "新规则不能改变飞书权限、工作文件夹、执行工具、其他助手或历史任务；这些须走现有设置。"
-            "本条入口24小时内可首次更新，成功后只允许同内容重试；不要在回复中展示令牌。")
+            "本条入口在消息发出后24小时内有效；保存后经检查或监督发现还要补充修正的，继续用同一入口 --replace 改好，不要让用户另发消息；不要在回复中展示令牌。")
     return (f"\n\n[Bridge 可信助手更新入口；{'当前群成员' if chat_type == 'group' else '创建者'}可用] "
             + RULE_UPDATE_INTENT
             + f"确认属于明确的长期规则更新后，才运行 {command} --rule '合并旧规则后的完整新规则'。"
@@ -231,15 +231,23 @@ def update_items(groups, data):
             return _propose(config, path, inbox_path, item, source_id, data)
         prior = receipts.get(source_id)
         receipt = hashlib.sha256(json.dumps({'ops': ops}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        created_at = item.get('created_at')
+        fresh = (isinstance(created_at, (int, float))
+                 and 0 <= time.time() - created_at <= UPDATE_AUTH_TTL_SECONDS)
         if prior and not listing_only:
             previous = prior if isinstance(prior, dict) else {'hash': prior, 'updated': True}
-            if not hmac.compare_digest(previous['hash'], receipt):
-                raise BridgeError(409, 'self_update_conflict', '这条消息已更新过规则，不能再次覆盖；请发送新消息')
-            return {**{k: v for k, v in previous.items() if k != 'hash'}, 'already_applied': True,
-                    'rules': listing(config, item['sender_id'])}
-        created_at = item.get('created_at')
-        if not prior and (not isinstance(created_at, (int, float))
-                          or not 0 <= time.time() - created_at <= UPDATE_AUTH_TTL_SECONDS):
+            applied = previous.get('hashes') or [previous['hash']]
+            if any(hmac.compare_digest(h, receipt) for h in applied):
+                return {**{k: v for k, v in previous.items() if k not in ('hash', 'hashes')},
+                        'already_applied': True, 'rules': listing(config, item['sender_id'])}
+            # Follow-up edits from the same itemized request (e.g. refining the rule it
+            # just added after review) stay allowed while the entry is still valid: the
+            # first call could already have made any of these changes. Legacy string
+            # receipts keep their original read-only meaning across migration.
+            if not isinstance(prior, dict) or not fresh:
+                raise BridgeError(409, 'self_update_conflict',
+                                  '这条消息的规则更新入口已超过24小时，不能再修改；请发送新消息')
+        if not prior and not fresh:
             raise BridgeError(403, 'self_update_expired', '这条消息的规则更新入口已过期，请发送新消息确认')
         if listing_only:
             return {'rules': listing(config, item['sender_id']), 'has_legacy_rule': bool(shared_rule(config)),
@@ -247,7 +255,10 @@ def update_items(groups, data):
         results = apply_rules(config, ops, sender_id=item['sender_id'], chat_type=chat_type, source_id=source_id,
                               chat_id=item['chat_id'] if chat_type == 'group' else None, direct=True)
         changed = any('duplicate_of' not in r and not r.get('unchanged') for r in results)
-        receipts[source_id] = {'hash': receipt, 'updated': changed, 'results': results}
+        applied = (prior.get('hashes') or [prior['hash']]) if isinstance(prior, dict) else []
+        changed_any = changed or bool(isinstance(prior, dict) and prior.get('updated'))
+        receipts[source_id] = {'hash': receipt, 'hashes': applied + [receipt], 'updated': changed_any,
+                               'results': results}
         atomic_write(path, config)
         return {'updated': changed, 'already_applied': False, 'results': results,
                 'rules': listing(load(path), item['sender_id'])}

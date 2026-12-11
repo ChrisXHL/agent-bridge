@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import resource
 import secrets
 import shlex
@@ -49,9 +50,75 @@ CODEX_SANDBOX_MODE = "danger-full-access"
 CODEX_REASONING_EFFORT = "medium"
 MAX_ACTIVE_TASKS = int(os.getenv("BRIDGE_MAX_ACTIVE_TASKS", "10"))
 MAX_CONCURRENCY = 20
-BACKENDS = ('codex', 'claude')
-BACKEND_NAMES = {'codex': 'Codex', 'claude': 'Claude Code'}
+BACKENDS = ('codex', 'claude', 'gemini')
+BACKEND_NAMES = {'codex': 'Codex', 'claude': 'Claude Code', 'gemini': 'agy CLI'}  # 'gemini' id now runs agy
+RESUMABLE_BACKENDS = ('claude', 'gemini')  # Own durable turn store; continue interrupted turns themselves.
 TARGET_NOFILE_LIMIT = 4096
+
+# Local patch 2026-12-03 (infra hold): a Codex turn that fails because of the
+# account or service (expired login, usage limit, routing timeout) is not the
+# task's fault. Instead of ending as 失败 the same task is re-queued and every
+# Codex delivery pauses until the hold expires; see Engine._codex_infra_requeue.
+CODEX_INFRA_HOLD_KEY = 'codex_infra_hold'
+CODEX_INFRA_MAX_RETRIES = int(os.getenv('BRIDGE_CODEX_INFRA_MAX_RETRIES', '30'))
+CODEX_INFRA_NOTE = ('（系统说明：上一轮因 Codex 服务侧问题（登录失效、额度用尽或连接超时）没有执行完，'
+                    'Bridge 已在恢复后原样重试。请先核对此前是否已有部分完成或已经写入、发送的内容，'
+                    '避免重复建档或重复发送，再继续完成原任务。）')
+_INFRA_RULES = (
+    # (pattern, hold seconds, label)
+    (re.compile(r'usageLimitExceeded|usage limit', re.I), 3600, '额度用尽'),
+    (re.compile(r'could not be refreshed|\bunauthorized\b|sign in again|401 Unauthorized', re.I), 1800, '登录失效'),
+    (re.compile(r'rate.?limit|Too Many Requests|HTTP 429|overloaded', re.I), 600, '限流'),
+    (re.compile(r'workspace routing discovery timed out|stream disconnected|connection (?:reset|refused)', re.I), 300,
+     '连接超时'),
+)
+_RETRY_AT = re.compile(r'try again at (\w+) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}):(\d{2}) ?([AP]M)', re.I)
+
+
+def codex_infra_failure(error_text):
+    """Return (label, hold_until) when a failed Codex turn was caused by the service, else None."""
+    text = str(error_text or '')
+    for pattern, seconds, label in _INFRA_RULES:
+        if pattern.search(text):
+            until = time.time() + seconds
+            match = _RETRY_AT.search(text) if label == '额度用尽' else None
+            if match:
+                try:
+                    stamp = time.strptime(' '.join(match.groups()), '%b %d %Y %I %M %p')
+                    until = max(time.time() + 300, time.mktime(stamp) + 120)
+                except ValueError:
+                    pass
+            return label, until
+    return None
+
+
+# Local patch 2026-12-06: Gemini (agy) quota protection and batch pacing.
+# agy reports "Individual quota reached ... Resets in 12m28s" when a quota window is
+# used up. Such a task is re-queued instead of failed and every Gemini delivery
+# pauses until the reset. Connections listed in settings.gemini_pacing (RoboAtlas
+# batch assistants) run one at a time, with a minimum gap, and only while the
+# quota snapshot written by the gemini-usage poller stays above reserve floors.
+GEMINI_HOLD_KEY = 'gemini_quota_hold'
+GEMINI_PACING_KEY = 'gemini_pacing'
+GEMINI_PACING_LAST_KEY = 'gemini_pacing_last_start'
+GEMINI_USAGE_FILE = 'gemini-usage.json'
+GEMINI_QUOTA_NOTE = ('（系统说明：上一轮因 Gemini 额度暂时用完没有执行完，Bridge 已在额度恢复后原样重试。'
+                     '请先核对此前是否已有部分完成或已经写入、发送的内容，避免重复建档或重复发送，再继续完成原任务。）')
+_GEMINI_QUOTA = re.compile(r'Individual quota reached|quota (?:reached|exceeded)|RESOURCE_EXHAUSTED', re.I)
+_GEMINI_RESETS = re.compile(r'Resets in\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?', re.I)
+
+
+def gemini_quota_failure(error_text):
+    """Hold-until timestamp when a failed agy turn ran out of quota, else None."""
+    text = str(error_text or '')
+    if not _GEMINI_QUOTA.search(text):
+        return None
+    match = _GEMINI_RESETS.search(text)
+    seconds = 1800
+    if match and any(match.groups()):
+        h, m, sec = (int(x or 0) for x in match.groups())
+        seconds = h * 3600 + m * 60 + sec
+    return time.time() + max(seconds, 60) + 60
 
 
 def now():
@@ -108,6 +175,8 @@ def open_claude_task_conversation(store, task_id):
     task = store.task(task_id)
     if task.get("archived"):
         raise BridgeError(409, "historical_task", "这条历史任务没有可打开的对话")
+    if task.get("execution_backend") == "gemini":
+        return open_gemini_task_conversation(store, task)
     if task.get("execution_backend") != "claude":
         return open_codex_task_conversation(store, task)
     thread_id = task.get("thread_id")
@@ -153,6 +222,39 @@ def open_claude_task_conversation(store, task_id):
     return {"opened": True}
 
 
+def open_gemini_task_conversation(store, task):
+    """Open a completed Bridge-owned agy conversation in Terminal."""
+    try:
+        thread_id = str(uuid.UUID(task.get("thread_id") or ""))
+    except (ValueError, TypeError) as exc:
+        raise BridgeError(409, "conversation_not_ready", "任务还没有建立对话") from exc
+    if task["status"] in ("等待 Codex", "执行中"):
+        raise BridgeError(409, "conversation_busy", "agy 正在执行，完成后再打开对话")
+    state_path = Path(store.db_path).parent / "gemini-threads.sqlite3"
+    if not state_path.is_file():
+        raise BridgeError(404, "conversation_unavailable", "这条任务的 agy 会话记录不存在")
+    with sqlite3.connect(state_path, timeout=5) as db:
+        try:
+            row = db.execute("SELECT cwd,session_started,conversation_id FROM threads WHERE id=?", (thread_id,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        busy = db.execute("SELECT 1 FROM turns WHERE thread_id=? AND status='inProgress' LIMIT 1",
+                          (thread_id,)).fetchone()
+    if not row or not row[1] or not row[2]:
+        raise BridgeError(409, "conversation_not_ready", "agy 对话尚未创建成功")
+    if busy:
+        raise BridgeError(409, "conversation_busy", "agy 正在执行，完成后再打开对话")
+    cwd = Path(row[0])
+    if not cwd.is_dir():
+        raise BridgeError(409, "project_unavailable", "工作文件夹暂时无法访问，不能打开 agy 对话")
+    if sys.platform != "darwin":
+        raise BridgeError(501, "terminal_unavailable", "当前系统不支持从面板打开 agy 终端对话")
+    from gemini_runtime import resolve_gemini_binary
+    command = (f"cd {shlex.quote(str(cwd))} && {shlex.quote(resolve_gemini_binary())} "
+               f"--conversation {shlex.quote(row[2])}")
+    return _open_in_terminal(command, "agy")
+
+
 def raise_nofile_limit(target=TARGET_NOFILE_LIMIT):
     """Raise this service's soft limit before launching its Codex app-server."""
     try:
@@ -185,13 +287,14 @@ class LocalCodexTransport:
     def send(self, thread_id, message):
         return self.send_with_receipt(thread_id, message)
 
-    def send_with_receipt(self, thread_id, message, receipt_id=None, on_accepted=None):
+    def send_with_receipt(self, thread_id, message, receipt_id=None, on_accepted=None, model=None, effort=None):
         response = self.client.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": message}],
             **({"clientUserMessageId": str(uuid.uuid5(uuid.NAMESPACE_URL, receipt_id))} if receipt_id else {}),
             "approvalPolicy": CODEX_APPROVAL_POLICY,
             "sandboxPolicy": {"type": "dangerFullAccess"},
-            "effort": CODEX_REASONING_EFFORT,
+            "effort": effort or CODEX_REASONING_EFFORT,
+            **({"model": model} if model else {}),
         })
         turn_id = response.get("turn", {}).get("id")
         if not turn_id:
@@ -322,6 +425,11 @@ class Store:
                 db.execute('ALTER TABLE connections ADD COLUMN deleted_at REAL')
             if 'status_before_delete' not in connection_columns:
                 db.execute('ALTER TABLE connections ADD COLUMN status_before_delete TEXT')
+            # Local patch: per-assistant model / reasoning effort ('' = the tool's default).
+            if 'model' not in connection_columns:
+                db.execute("ALTER TABLE connections ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            if 'reasoning_effort' not in connection_columns:
+                db.execute("ALTER TABLE connections ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
             if 'execution_backend' not in {r[1] for r in db.execute('PRAGMA table_info(tasks)')}:
                 db.execute("ALTER TABLE tasks ADD COLUMN execution_backend TEXT NOT NULL DEFAULT 'codex'")
             if 'private' not in {r[1] for r in db.execute('PRAGMA table_info(tasks)')}:
@@ -538,13 +646,57 @@ class Store:
         return self.connection(cid)
 
     def set_execution_backend(self, cids, backend):
-        if backend not in ('codex', 'claude'):
-            raise BridgeError(400, 'invalid_backend', '请选择 Codex CLI 或 Claude Code CLI')
+        if backend not in BACKENDS:
+            raise BridgeError(400, 'invalid_backend', '请选择 Codex CLI、Claude Code CLI 或 agy CLI')
+        import model_choices
         with self.db() as db:
             for cid in set(cids):
-                if db.execute('UPDATE connections SET execution_backend=?,updated_at=? WHERE id=?',
-                              (backend, now(), cid)).rowcount != 1:
+                # Model names belong to one tool: a switch falls back to the new tool's default
+                # model; effort carries over where the new tool accepts it.
+                if db.execute("""UPDATE connections SET
+                        model=CASE WHEN execution_backend=? THEN model ELSE '' END,
+                        reasoning_effort=CASE WHEN ? THEN reasoning_effort ELSE '' END,
+                        execution_backend=?,updated_at=? WHERE id=?""",
+                        (backend, backend in model_choices.EFFORT_BACKENDS, backend, now(), cid)).rowcount != 1:
                     raise BridgeError(404, 'connection_not_found', '连接不存在')
+            self.follow_connection_backends(db)
+
+    def set_run_settings(self, cids, model, effort):
+        """Local patch: per-assistant model and reasoning effort; applies to turns started from now on."""
+        import model_choices
+        model, effort = (model or '').strip(), (effort or '').strip()
+        if not model_choices.valid_model(model):
+            raise BridgeError(400, 'invalid_model', '模型名称无效')
+        if not model_choices.valid_effort(effort):
+            raise BridgeError(400, 'invalid_effort', '推理强度无效')
+        with self.db() as db:
+            for cid in set(cids):
+                if db.execute('UPDATE connections SET model=?,reasoning_effort=?,updated_at=? WHERE id=?',
+                              (model, effort, now(), cid)).rowcount != 1:
+                    raise BridgeError(404, 'connection_not_found', '连接不存在')
+
+    def copy_run_settings(self, source, target):
+        src = self.connection(source)
+        self.set_execution_backend([target], src['execution_backend'])
+        self.set_run_settings([target], src.get('model') or '', src.get('reasoning_effort') or '')
+
+    @staticmethod
+    def follow_connection_backends(db):
+        """Local patch: a task still waiting to start runs on its assistant's current
+        execution tool. Without this, switching an assistant from Codex to Claude left
+        its queued tasks (and every topic follow-up serialized behind them) waiting in
+        the Codex queue indefinitely. The old backend's thread cannot be resumed by the
+        new one, so the task starts a fresh conversation there; nothing in flight moves."""
+        return db.execute("""UPDATE tasks SET
+                execution_backend=(SELECT c.execution_backend FROM connections c WHERE c.id=tasks.connection_id),
+                thread_id=NULL, updated_at=?
+            WHERE status='等待 Codex'
+              AND COALESCE(error_code,'') NOT IN ('collaboration_waiting','codex_desktop_queued')
+              AND COALESCE(execution_backend,'codex')!=
+                  (SELECT COALESCE(c.execution_backend,'codex') FROM connections c WHERE c.id=tasks.connection_id)
+              AND EXISTS (SELECT 1 FROM messages m WHERE m.task_id=tasks.id AND m.delivery='queued')
+              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.task_id=tasks.id
+                  AND m.delivery IN ('sending','uncertain','desktop_queued'))""", (now(),)).rowcount
 
     def submit(self, connection, payload, request_id):
         if not isinstance(payload, dict) or set(payload) - {"task_id", "message", "request_id", "continue_from", "private"}:
@@ -573,7 +725,7 @@ class Store:
         cid = connection["id"]
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute('SELECT status,deleted_at FROM connections WHERE id=?', (cid,)).fetchone()
+            current = db.execute('SELECT status,deleted_at,execution_backend FROM connections WHERE id=?', (cid,)).fetchone()
             if not current or current['status'] == '已停用' or current['deleted_at'] is not None:
                 raise BridgeError(403, 'connection_disabled', '连接已停用')
             existing = db.execute("SELECT * FROM messages WHERE connection_id=? AND request_id=?", (cid, request_id)).fetchone()
@@ -589,6 +741,12 @@ class Store:
                 if task['error_code'] == COLLABORATION_WAITING:
                     raise BridgeError(409,'conversation_busy','原任务还在等协作结果，请稍后续接')
                 task_id = task["id"]
+                if (task['execution_backend'] or 'codex') != (current['execution_backend'] or 'codex') and task['status'] not in ('执行中', '需要你处理'):
+                    # Local patch: a follow-up on a task from before the assistant switched
+                    # execution tools runs on the current tool in a fresh conversation,
+                    # instead of re-queuing on the old tool.
+                    db.execute('UPDATE tasks SET execution_backend=?,thread_id=NULL WHERE id=?',
+                               (current['execution_backend'] or 'codex', task_id))
             else:
                 thread_id = None
                 if continue_from:
@@ -684,13 +842,18 @@ class Store:
 
 
 class Engine:
-    def __init__(self, store, transport=None, interval=2, max_active=MAX_ACTIVE_TASKS, history_inbox_path=None, claude_transport=None):
+    def __init__(self, store, transport=None, interval=2, max_active=MAX_ACTIVE_TASKS, history_inbox_path=None, claude_transport=None,
+                 gemini_transport=None):
         if max_active < 1:
             raise ValueError("max_active must be positive")
         self.store = store
         self.transport = transport or LocalCodexTransport()
         self.claude_transport = claude_transport
         self.claude_lock = threading.Lock()
+        self.gemini_transport = gemini_transport
+        # Local patch: callables (connection_id, skill_names) that bind used skills to the
+        # assistant owning that connection (Feishu configs, WeChat and platform accounts).
+        self.skill_binders = []
         self.interval = interval
         self.max_active = max_active
         self.stop = threading.Event()
@@ -706,6 +869,12 @@ class Engine:
             self.transport.client.on_server_request = self._on_server_request
 
     def _transport_for(self, backend):
+        if backend == 'gemini':
+            with self.claude_lock:
+                if self.gemini_transport is None:
+                    from gemini_runtime import GeminiTransport
+                    self.gemini_transport = GeminiTransport(Path(self.store.db_path).parent)
+                return self.gemini_transport
         if backend != 'claude':
             return self.transport
         with self.claude_lock:
@@ -877,7 +1046,7 @@ class Engine:
                 elif last.get('id'):
                     continue
             state = last.get("status")
-            if (state == 'interrupted' and row['execution_backend'] != 'claude'
+            if (state == 'interrupted' and row['execution_backend'] not in RESUMABLE_BACKENDS
                     and self._auto_continue(row['id'])):
                 continue
             if state == 'interrupted' and (thread.get('status') or {}).get('type') == 'notLoaded':
@@ -887,6 +1056,8 @@ class Engine:
             items = last.get("items") or []
             final = next((x.get("text") for x in reversed(items) if x.get("type") == "agentMessage"
                           and x.get('phase') != 'commentary' and x.get("text")), None)
+            if state in ("completed", "failed"):
+                self._bind_used_skills(row, last)
             if state == "completed":
                 if self.collaboration and self.collaboration.topics.pause_for_question(row['id']):
                     continue
@@ -896,7 +1067,12 @@ class Engine:
                         self.store.set_task(row['id'],'失败','主助手提前结束，尚未收齐协作结果，请查看子任务状态。','collaboration_incomplete')
                 else:self.store.set_task(row["id"], "已完成", final)
             elif state == "failed":
-                self.store.set_task(row["id"], "失败", str(last.get("error") or "Codex 执行失败"), "codex_failed")
+                error = str(last.get("error") or "Codex 执行失败")
+                if row['execution_backend'] == 'codex' and self._codex_infra_requeue(row['id'], error):
+                    continue
+                if row['execution_backend'] == 'gemini' and self._gemini_quota_requeue(row['id'], error):
+                    continue
+                self.store.set_task(row["id"], "失败", error, "codex_failed")
             elif state == "interrupted":
                 self.store.set_task(row["id"], "已停止")
             elif state in ("inProgress", "in_progress") and row["status"] != "需要你处理":
@@ -904,10 +1080,188 @@ class Engine:
         with self.store.db() as db:
             active = any(r[0] not in self.archived_tasks for r in db.execute("SELECT id FROM tasks WHERE status IN ('执行中','需要你处理')"))
         if not active:
-            for transport in (self.transport, self.claude_transport):
+            for transport in (self.transport, self.claude_transport, self.gemini_transport):
                 release = getattr(transport, "release_idle", None)
                 if release:
                     release()
+
+    def codex_infra_hold(self):
+        """Active Codex service hold as a dict, or None."""
+        with self.store.db() as db:
+            row = db.execute('SELECT value FROM settings WHERE key=?', (CODEX_INFRA_HOLD_KEY,)).fetchone()
+        try:
+            hold = json.loads(row[0]) if row else None
+        except ValueError:
+            return None
+        if not isinstance(hold, dict) or float(hold.get('until') or 0) <= now():
+            return None
+        return hold
+
+    def _bind_used_skills(self, row, turn):
+        """Local patch: bind every skill a finished turn used to the assistant that ran it."""
+        if not self.skill_binders:
+            return
+        try:
+            from assistant_skills import bindable, refs_from_tool
+            transport = self._transport_for(row['execution_backend'])
+            if hasattr(transport, 'skill_refs'):
+                if not turn.get('id'):
+                    return
+                refs = transport.skill_refs(row['thread_id'], turn['id'])
+                cwd = transport.thread_cwd(row['thread_id'])
+            else:  # Codex: SKILL.md reads show up as shell commands in the turn items
+                refs = [ref for item in turn.get('items') or [] if item.get('type') == 'commandExecution'
+                        for ref in refs_from_tool('shell', item.get('command'))]
+                cwd = None
+            if not refs:
+                return
+            with self.store.db() as db:
+                task = db.execute('SELECT t.connection_id,c.project_id FROM tasks t JOIN connections c '
+                                  'ON c.id=t.connection_id WHERE t.id=?', (row['id'],)).fetchone()
+            if not task:
+                return
+            if cwd is None:
+                try:
+                    cwd = self.store.project(task['project_id'])['path']
+                except Exception:
+                    cwd = None
+            names = bindable(Path(self.store.db_path).parent, refs, cwd)
+            if not names:
+                return
+            changed = sum(binder(task['connection_id'], names) or 0 for binder in self.skill_binders)
+            if changed:
+                LOG.info('skills auto-bound task=%s skills=%s assistants=%s', row['id'], names, changed)
+        except Exception:
+            LOG.exception('skill auto-binding failed task=%s', row['id'])
+
+    def _codex_infra_requeue(self, task_id, error):
+        """Re-queue a Codex task whose turn failed for service reasons and pause Codex deliveries."""
+        found = codex_infra_failure(error)
+        if not found:
+            return False
+        label, until = found
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute('SELECT connection_id,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if not task or task['status'] not in ('执行中', '需要你处理'):
+                return False
+            used = db.execute('SELECT COUNT(*) FROM messages WHERE task_id=? AND content=?',
+                              (task_id, CODEX_INFRA_NOTE)).fetchone()[0]
+            if used >= CODEX_INFRA_MAX_RETRIES:
+                return False
+            t = now()
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,'queued',NULL,?,?)",
+                       ('msg_' + uuid.uuid4().hex[:20], task_id, task['connection_id'],
+                        'infra-retry-' + uuid.uuid4().hex, digest(CODEX_INFRA_NOTE + task_id + str(used)),
+                        CODEX_INFRA_NOTE, t, t))
+            db.execute("UPDATE tasks SET status='等待 Codex',result=?,error_code='codex_infra_hold',updated_at=? WHERE id=?",
+                       (f'Codex 暂时不可用（{label}），恢复后自动重试。', t, task_id))
+            row = db.execute('SELECT value FROM settings WHERE key=?', (CODEX_INFRA_HOLD_KEY,)).fetchone()
+            try:
+                previous = json.loads(row[0]) if row else {}
+            except ValueError:
+                previous = {}
+            if not isinstance(previous, dict) or float(previous.get('until') or 0) < until:
+                previous = {'until': until, 'reason': label, 'error': error[:300], 'task_id': task_id, 'since': t}
+            db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (CODEX_INFRA_HOLD_KEY, json.dumps(previous, ensure_ascii=False)))
+        LOG.warning('codex infra failure (%s); task=%s re-queued attempt=%s; Codex deliveries held until %s',
+                    label, task_id, used + 1, time.strftime('%m-%d %H:%M', time.localtime(previous['until'])))
+        return True
+
+    def _setting(self, db, key):
+        row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        try:
+            return json.loads(row[0]) if row else None
+        except ValueError:
+            return None
+
+    def _gemini_quota_requeue(self, task_id, error):
+        """Re-queue a Gemini task that ran out of quota and pause Gemini deliveries until reset."""
+        until = gemini_quota_failure(error)
+        if not until:
+            return False
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute('SELECT connection_id,status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if not task or task['status'] not in ('执行中', '需要你处理'):
+                return False
+            used = db.execute('SELECT COUNT(*) FROM messages WHERE task_id=? AND content=?',
+                              (task_id, GEMINI_QUOTA_NOTE)).fetchone()[0]
+            if used >= CODEX_INFRA_MAX_RETRIES:
+                return False
+            t = now()
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,'queued',NULL,?,?)",
+                       ('msg_' + uuid.uuid4().hex[:20], task_id, task['connection_id'],
+                        'infra-retry-' + uuid.uuid4().hex, digest(GEMINI_QUOTA_NOTE + task_id + str(used)),
+                        GEMINI_QUOTA_NOTE, t, t))
+            db.execute("UPDATE tasks SET status='等待 Codex',result=?,error_code='gemini_quota_hold',updated_at=? WHERE id=?",
+                       ('Gemini 额度暂时用完，恢复后自动重试。', t, task_id))
+            previous = self._setting(db, GEMINI_HOLD_KEY)
+            if not isinstance(previous, dict) or float(previous.get('until') or 0) < until:
+                previous = {'until': until, 'error': str(error)[:300], 'task_id': task_id, 'since': t}
+            db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (GEMINI_HOLD_KEY, json.dumps(previous, ensure_ascii=False)))
+        LOG.warning('gemini quota reached; task=%s re-queued attempt=%s; Gemini deliveries held until %s',
+                    task_id, used + 1, time.strftime('%m-%d %H:%M', time.localtime(previous['until'])))
+        return True
+
+    def gemini_usage(self):
+        """Latest quota snapshot written by the gemini-usage poller, or None when missing/stale."""
+        try:
+            data = json.loads((Path(self.store.db_path).parent / GEMINI_USAGE_FILE).read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or now() - float(data.get('at') or 0) > 1200:
+            return None
+        return data
+
+    @staticmethod
+    def _gemini_glide_floor(cfg):
+        """Optional even spreading: the weekly floor falls linearly from start_pct (at start_at)
+        to end_pct (at end_at), so batch work cannot spend days of budget in one burst."""
+        glide = cfg.get('weekly_glide')
+        try:
+            t0, t1 = float(glide['start_at']), float(glide['end_at'])
+            p0, p1 = float(glide['start_pct']), float(glide['end_pct'])
+        except (TypeError, KeyError, ValueError):
+            return 0.0
+        if t1 <= t0:
+            return p1
+        frac = min(max((now() - t0) / (t1 - t0), 0.0), 1.0)
+        return p0 + (p1 - p0) * frac
+
+    def _gemini_gate(self, db):
+        """(held, pacing) for this delivery pass. held pauses all Gemini work; pacing describes
+        whether a paced (batch) connection may start one more turn now."""
+        hold = self._setting(db, GEMINI_HOLD_KEY)
+        held = isinstance(hold, dict) and float(hold.get('until') or 0) > now()
+        cfg = self._setting(db, GEMINI_PACING_KEY)
+        if not isinstance(cfg, dict) or not cfg.get('enabled') or not isinstance(cfg.get('connections'), list):
+            return held, None
+        conns = {c for c in cfg['connections'] if isinstance(c, str)}
+        reason = None
+        usage = self.gemini_usage()
+        if usage is None:
+            reason = 'usage_unknown'
+        elif float(usage.get('weekly') or 0) < max(float(cfg.get('min_weekly_pct', 50)), self._gemini_glide_floor(cfg)):
+            reason = 'weekly_reserve'
+        elif float(usage.get('five_hour') or 0) < float(cfg.get('min_5h_pct', 40)):
+            reason = 'five_hour_reserve'
+        if reason is None:
+            marks = ','.join('?' * len(conns)) or "''"
+            running = db.execute(f"SELECT COUNT(*) FROM tasks WHERE execution_backend='gemini' AND status IN ('执行中','需要你处理') "
+                                 f"AND connection_id IN ({marks})", tuple(conns)).fetchone()[0]
+            if running >= int(cfg.get('max_active', 1)):
+                reason = 'busy'
+            else:
+                last = self._setting(db, GEMINI_PACING_LAST_KEY)
+                if isinstance(last, (int, float)) and now() - last < float(cfg.get('min_interval_sec', 300)):
+                    reason = 'interval'
+        if reason != getattr(self, '_gemini_pace_reason', None):
+            LOG.info('gemini pacing for batch assistants: %s', reason or 'open')
+            self._gemini_pace_reason = reason
+        return held, {'connections': conns, 'open': reason is None, 'reason': reason}
 
     def _auto_continue(self, task_id):
         """Local patch: a Codex turn cut off by a restart continues in the same thread
@@ -983,6 +1337,8 @@ class Engine:
 
     def _deliver_one(self):
         with self.store.db() as db:
+            if self.store.follow_connection_backends(db):
+                LOG.info('queued tasks moved to their assistant\'s current execution tool')
             # An unresolved delivery receipt is not a running turn. Preserve
             # the record; actual Codex approvals still reserve their slot.
             active_rows=self._active_rows(db)
@@ -994,7 +1350,9 @@ class Engine:
                 if not r['depth'] and not r['private']:
                     active_by_backend[backend]=active_by_backend.get(backend,0)+1
             limits=self._limits(db)
+            gemini_held, gemini_pacing = self._gemini_gate(db)
             rows = db.execute("""SELECT m.*,t.thread_id,t.status AS task_status,t.execution_backend,t.private,c.project_id,
+                c.model AS run_model,c.reasoning_effort AS run_effort,
                 COALESCE((SELECT depth FROM assistant_calls a WHERE a.child_task=t.id),0) AS depth
                 FROM messages m JOIN tasks t ON t.id=m.task_id JOIN connections c ON c.id=t.connection_id
                 WHERE m.delivery='queued' AND t.error_code IS NOT 'collaboration_waiting' AND (c.status!='已停用' OR EXISTS(SELECT 1 FROM assistant_calls a WHERE a.child_task=t.id))
@@ -1002,17 +1360,36 @@ class Engine:
                     AND older.delivery IN ('queued','sending','uncertain')
                     AND NOT (older.delivery='queued' AND EXISTS (SELECT 1 FROM assistant_resume_messages resume
                         WHERE resume.message_id=m.id AND resume.resume_key GLOB 'collaboration-*')))
-                ORDER BY EXISTS(SELECT 1 FROM assistant_resume_messages r WHERE r.message_id=m.id) DESC,m.created_at""").fetchall()
+                ORDER BY EXISTS(SELECT 1 FROM assistant_resume_messages r WHERE r.message_id=m.id) DESC,
+                    (m.request_id GLOB 'infra-retry-*') DESC,m.created_at""").fetchall()
+        codex_held = None
         for row in rows:
             if row['task_id'] in self.archived_tasks:
                 continue
             if row['execution_backend'] == 'codex' and not self._codex_desktop_open():
                 continue
+            if row['execution_backend'] == 'codex':
+                if codex_held is None:
+                    codex_held = bool(self.codex_infra_hold())
+                if codex_held:
+                    continue
+            paced = False
+            if row['execution_backend'] == 'gemini':
+                if gemini_held:
+                    continue
+                if gemini_pacing and row['connection_id'] in gemini_pacing['connections']:
+                    if not gemini_pacing['open']:
+                        continue
+                    paced = True
             if self.collaboration and not self.collaboration.may_deliver(dict(row)):continue
             backend=row['execution_backend'] if row['execution_backend'] in BACKENDS else 'codex'
             if not row['depth'] and not row['private']:
                 if active_by_backend.get(backend,0)>=limits[backend]:continue
             if self._deliver_message(dict(row)):
+                if paced:
+                    with self.store.db() as db:
+                        db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                   (GEMINI_PACING_LAST_KEY, json.dumps(now())))
                 return
 
     def _deliver_message(self, msg):
@@ -1069,9 +1446,26 @@ class Engine:
                 with self.store.db() as db:
                     db.execute("UPDATE messages SET turn_id=?,updated_at=? WHERE id=? AND delivery='sending'",
                                (turn_id,now(),msg['id']))
+            # Local patch: the assistant's model / effort, passed only when set so the tool's
+            # own default stays in charge otherwise.
+            run = {k: v for k, v in (('model', msg.get('run_model')), ('effort', msg.get('run_effort'))) if v}
+            if run.get('effort') and msg.get('execution_backend') == 'gemini':
+                run.pop('effort')
+            if run:
+                import model_choices
+                try:
+                    note = model_choices.supervisor_note(
+                        msg.get('execution_backend'), run, getattr(self.transport, 'client', None), CODEX_REASONING_EFFORT)
+                    if note and not content.endswith(note):
+                        # Stored with the payload: delivery recovery matches the exact sent text.
+                        content += note
+                        with self.store.db() as db:
+                            db.execute('UPDATE delivery_payloads SET content=? WHERE message_id=?', (content, msg['id']))
+                except Exception:
+                    LOG.warning('supervisor model note skipped task=%s', msg['task_id'], exc_info=True)
             send_with_receipt = getattr(transport,'send_with_receipt',None)
-            turn_id = (send_with_receipt(thread_id,content,msg['id'],accepted) if send_with_receipt
-                       else transport.send(thread_id,content))
+            turn_id = (send_with_receipt(thread_id,content,msg['id'],accepted,**run) if send_with_receipt
+                       else transport.send(thread_id,content,**run))
             with self.store.db() as db:
                 db.execute("UPDATE messages SET delivery='delivered',turn_id=?,updated_at=? WHERE id=?", (turn_id, now(), msg["id"]))
                 db.execute("""UPDATE tasks SET
@@ -1092,10 +1486,28 @@ class Engine:
             self._delivery_error(msg, "delivery_uncertain", str(exc), uncertain=True)
         return True
 
+    def _with_original_request(self, msg):
+        """Local patch 2026-12-06: a system retry/continue note only makes sense inside the
+        original conversation. When the task starts a fresh conversation (its assistant moved
+        to another execution tool), append the task's original request so it can be redone."""
+        if msg.get('thread_id') or not str(msg.get('request_id') or '').startswith(('infra-retry-', 'auto-continue-')):
+            return msg
+        with self.store.db() as db:
+            first = db.execute("""SELECT content FROM messages WHERE task_id=? AND delivery='delivered'
+                AND request_id NOT GLOB 'infra-retry-*' AND request_id NOT GLOB 'auto-continue-*'
+                AND request_id NOT GLOB 'recover-*' ORDER BY created_at LIMIT 1""", (msg['task_id'],)).fetchone()
+        if not first:
+            return msg
+        LOG.info('retry note carries original request on new conversation task=%s', msg['task_id'])
+        return {**msg, 'content': msg['content'] + '\n\n（系统说明：本任务已换到新的执行工具，原会话无法接续，'
+                '下面是原任务消息。请先核对此前是否已经写入、发送或创建过内容，避免重复，再完成原任务。）'
+                '\n\n【原任务消息】\n' + first['content']}
+
     def _saved_payload(self,msg):
         with self.store.db() as db:
             row=db.execute('SELECT content FROM delivery_payloads WHERE message_id=?',(msg['id'],)).fetchone()
         if row:return row[0]
+        msg=self._with_original_request(msg)
         content=self.collaboration.prepare(msg) if self.collaboration else msg['content']
         with self.store.db() as db:
             db.execute('INSERT OR IGNORE INTO delivery_payloads VALUES (?,?)',(msg['id'],content))
@@ -1142,6 +1554,61 @@ class Engine:
         else:
             self.store.set_task(msg["task_id"], "失败", detail, code)
 
+    def stop_task(self, task_id, _seen=None):
+        """Stop a task from the panel: cancel queued sends, interrupt the live
+        turn on its backend, stop delegated sub-tasks, then mark it 已停止."""
+        _seen = _seen if _seen is not None else set()
+        if task_id in _seen:
+            return None
+        _seen.add(task_id)
+        if task_id in self.archived_tasks:
+            raise BridgeError(409, "historical_task", "历史任务仅供查看")
+        with self.store.db() as db:
+            row = db.execute("SELECT id,status,thread_id,execution_backend FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise BridgeError(404, "task_not_found", "任务不存在")
+            if row["status"] in ("已完成", "失败", "已停止"):
+                raise BridgeError(409, "task_finished", "任务已经结束")
+            db.execute("UPDATE messages SET delivery='failed',updated_at=? WHERE task_id=? AND delivery IN ('queued','desktop_queued')",
+                       (now(), task_id))
+            pending = [r["id"] for r in db.execute("SELECT id FROM approvals WHERE task_id=? AND state='pending'", (task_id,))]
+            try:
+                children = [r[0] for r in db.execute(
+                    "SELECT child_task FROM assistant_calls a JOIN tasks t ON t.id=a.child_task "
+                    "WHERE a.parent_task=? AND t.status NOT IN ('已完成','失败','已停止')", (task_id,))]
+            except sqlite3.OperationalError:
+                children = []
+        for approval_id in pending:
+            with self.approval_lock:
+                rpc_id = self.pending_approvals.pop(approval_id, None)
+                if rpc_id is not None:
+                    try:
+                        self.transport.client._write({"id": rpc_id, "result": {"decision": "decline"}})
+                    except Exception:
+                        pass
+            self.store.resolve_approval(approval_id)
+        interrupted = False
+        if row["thread_id"]:
+            transport = self._transport_for(row["execution_backend"])
+            try:
+                if row["execution_backend"] in RESUMABLE_BACKENDS:
+                    interrupted = bool(transport.interrupt(row["thread_id"]))
+                else:
+                    turns = transport.read(row["thread_id"]).get("turns") or []
+                    live = [t for t in turns if t.get("status") in ("inProgress", "in_progress") and t.get("id")]
+                    if live:
+                        transport.client.request("turn/interrupt", {"threadId": row["thread_id"], "turnId": live[-1]["id"]})
+                        interrupted = True
+            except Exception as exc:
+                LOG.warning("stop task interrupt failed task=%s reason=%s", task_id, exc)
+        for child in children:
+            try:
+                self.stop_task(child, _seen)
+            except BridgeError:
+                pass
+        LOG.info("task stopped from panel task=%s interrupted=%s children=%s", task_id, interrupted, len(children))
+        return self.store.set_task(task_id, "已停止", "已在面板手动停止。", "stopped_by_user")
+
     def close(self):
         self.stop.set()
         if self.worker:
@@ -1149,6 +1616,8 @@ class Engine:
         self.transport.close()
         if self.claude_transport:
             self.claude_transport.close()
+        if self.gemini_transport:
+            self.gemini_transport.close()
 
 
 def make_handler(store, engine, base_url, allowed_host=None,
@@ -1218,7 +1687,7 @@ def make_handler(store, engine, base_url, allowed_host=None,
                         raise BridgeError(403, "origin_forbidden", "来源无效")
                 if self.command == "GET" and path in ("/", "/panel"):
                     return self.serve_file(static / "index.html", "text/html; charset=utf-8")
-                if self.command == "GET" and path in ("/static/style.css", "/static/app.js", "/static/feishu-groups.js", "/static/assistants.js", "/static/weixin.js", "/static/platforms.js"):
+                if self.command == "GET" and path in ("/static/style.css", "/static/app.js", "/static/skills-picker.js", "/static/personal-memory.js", "/static/feishu-groups.js", "/static/assistants.js", "/static/weixin.js", "/static/platforms.js"):
                     mime = "text/css; charset=utf-8" if path.endswith("css") else "application/javascript; charset=utf-8"
                     return self.serve_file(static / path.split("/")[-1], mime)
                 if path == "/healthz" and self.command == "GET":
@@ -1229,7 +1698,12 @@ def make_handler(store, engine, base_url, allowed_host=None,
                     from bridge_setup import VERSION
                     return self.send_json(200,{'product':'codex-bridge','version':VERSION,
                         'source_root':str(ROOT.resolve()),'state_dir':str(Path(store.db_path).resolve().parent),
-                        'features':['signed-assistant-source-v1','group-recipient-v1','scheduled-group-handoff-v1','native-group-mention-v1','personal-preferences-v1','task-source-label-v1','collaboration-wait-resume-v1','collaboration-unlimited-child-tasks-v1']})
+                        'features':['signed-assistant-source-v1','group-recipient-v1','scheduled-group-handoff-v1','native-group-mention-v1','personal-preferences-v1','task-source-label-v1','collaboration-wait-resume-v1','collaboration-unlimited-child-tasks-v1','gemini-backend-v1']})
+                if path == "/api/skills" and self.command == "GET":
+                    if allowed_host is not None or self.client_address[0] not in ("127.0.0.1", "::1"):
+                        raise BridgeError(403, "local_only", "技能只能在本机查看")
+                    from assistant_skills import discover
+                    return self.send_json(200, {"skills": discover(Path(store.db_path).parent)})
                 if path == "/api/platforms" or path.startswith("/api/platforms/"):
                     if allowed_host is not None or self.client_address[0] not in ("127.0.0.1", "::1"):
                         raise BridgeError(403, "local_only", "平台设置只能在本机修改")
@@ -1286,6 +1760,14 @@ def make_handler(store, engine, base_url, allowed_host=None,
                         if not group_settings:raise BridgeError(503,'feishu_unavailable','飞书配置不可用')
                         from personal_preferences import manage as manage_preferences
                         return self.send_json(200,manage_preferences(group_settings,self.read_json()))
+                    if path == '/api/feishu/apps/memories' and self.command == 'POST':
+                        if not group_settings:raise BridgeError(503,'feishu_unavailable','飞书配置不可用')
+                        from personal_memory import panel as memory_panel
+                        return self.send_json(200,memory_panel(group_settings,self.read_json()))
+                    if path == '/api/feishu/personal-memory' and self.command == 'POST':
+                        if not group_settings:raise BridgeError(503,'feishu_unavailable','飞书配置不可用')
+                        from personal_memory import manage as manage_memory
+                        return self.send_json(200,manage_memory(group_settings,self.read_json()))
                     if path == '/api/feishu/assistant-self-update' and self.command == 'POST':
                         if not group_settings:raise BridgeError(503,'feishu_unavailable','飞书配置不可用')
                         from assistant_self_update import update as update_assistant_self
@@ -1322,7 +1804,7 @@ def make_handler(store, engine, base_url, allowed_host=None,
                             return self.serve_file(image, 'image/png')
                         data = self.read_json() if self.command == 'POST' else None
                         return self.send_json(200, onboarding.dispatch(path,self.command,data))
-                    if path in ('/api/feishu/catalog','/api/feishu/accounts','/api/feishu/accounts/remove','/api/feishu/accounts/restore','/api/feishu/apps','/api/feishu/apps/backend','/api/feishu/apps/enabled','/api/feishu/apps/remove','/api/feishu/apps/restore','/api/feishu/groups','/api/feishu/app-pairing','/api/feishu/group-defaults','/api/feishu/migration/export','/api/feishu/migration/import','/api/feishu/migration/stop','/api/feishu/assistant-template/export','/api/feishu/assistant-template/apply'):
+                    if path in ('/api/feishu/catalog','/api/feishu/accounts','/api/feishu/accounts/remove','/api/feishu/accounts/restore','/api/feishu/apps','/api/feishu/apps/backend','/api/feishu/apps/model','/api/feishu/skills','/api/feishu/apps/skills','/api/feishu/apps/enabled','/api/feishu/apps/remove','/api/feishu/apps/restore','/api/feishu/groups','/api/feishu/app-pairing','/api/feishu/group-defaults','/api/feishu/migration/export','/api/feishu/migration/import','/api/feishu/migration/stop','/api/feishu/assistant-template/export','/api/feishu/assistant-template/apply'):
                         if not group_settings: raise BridgeError(503,'feishu_unavailable','飞书配置不可用')
                         data = self.read_json() if self.command == 'POST' else None
                         return self.send_json(200, group_settings.dispatch(path,self.command,data))
@@ -1482,12 +1964,37 @@ def make_handler(store, engine, base_url, allowed_host=None,
                             except ValueError:
                                 raise BridgeError(400, 'invalid_token', 'Token 格式不对：请粘贴 claude setup-token 输出的完整 sk-ant- 开头的内容')
                     return self.send_json(200, claude_auth.summary())
+                if path == "/api/models" and self.command == "GET":
+                    # Local patch: models / efforts each execution tool offers, for per-assistant choice.
+                    import model_choices
+                    from urllib.parse import parse_qs
+                    backend = (parse_qs(urlsplit(self.path).query).get("backend") or ["codex"])[0]
+                    if backend not in BACKENDS:
+                        raise BridgeError(400, 'invalid_backend', '执行工具无效')
+                    client = getattr(getattr(engine, 'transport', None), 'client', None)
+                    return self.send_json(200, model_choices.choices(backend, client))
                 if path == "/api/concurrency" and self.command in ("GET", "POST"):
                     if engine is None:
                         raise BridgeError(503, "engine_unavailable", "任务调度暂不可用")
                     if self.command == "GET":
                         return self.send_json(200, engine.concurrency())
                     return self.send_json(200, engine.set_concurrency(self.read_json()))
+                if path == "/api/stuck-messages" and self.command == "GET":
+                    if feishu_settings_path is None:
+                        return self.send_json(200, [])
+                    import stuck_messages
+                    with store.db() as db:
+                        names = {r["id"]: r["source"] for r in db.execute("SELECT id, source FROM connections")}
+                    return self.send_json(200, stuck_messages.list_stuck(Path(feishu_settings_path).parent, names))
+                if path == "/api/stuck-messages/cancel" and self.command == "POST":
+                    import stuck_messages
+                    data = self.read_json()
+                    if (feishu_settings_path is None or not isinstance(data, dict)
+                            or not isinstance(data.get("app"), str) or not isinstance(data.get("message_id"), str)):
+                        raise BridgeError(400, "invalid_request", "取消请求无效")
+                    if not stuck_messages.cancel(Path(feishu_settings_path).parent, data["app"], data["message_id"]):
+                        raise BridgeError(404, "not_found", "这条消息已经不在等待中")
+                    return self.send_json(200, {"cancelled": True})
                 if path == "/api/tasks" and self.command == "GET":
                     tasks = store.tasks()
                     if "compact=1" in (urlsplit(self.path).query or ""):
@@ -1501,6 +2008,12 @@ def make_handler(store, engine, base_url, allowed_host=None,
                     if self.read_json() != {}:
                         raise BridgeError(400, "invalid_request", "打开对话的请求无效")
                     return self.send_json(200, open_claude_task_conversation(store, path.split("/")[-2]))
+                if path.startswith("/api/tasks/") and path.endswith("/stop") and self.command == "POST":
+                    if engine is None:
+                        raise BridgeError(503, "engine_unavailable", "任务调度暂不可用")
+                    if self.read_json() != {}:
+                        raise BridgeError(400, "invalid_request", "停止任务的请求无效")
+                    return self.send_json(200, engine.stop_task(path.split("/")[-2]))
                 if path.startswith("/api/tasks/") and self.command == "GET":
                     return self.send_json(200, store.task(path.rsplit("/", 1)[-1], include_source=True))
                 if path.startswith("/api/tasks/") and self.command == "PATCH":
@@ -1634,6 +2147,17 @@ def main():
     platforms = load_platforms(Path(args.db).parent, base_url, store)
     for channel in platforms.values():
         channel.start()
+    from assistant_skills import bind_accounts, bind_feishu, migrate_copies
+    try:
+        removed = migrate_copies(Path(args.db).parent, feishu_settings_path, [weixin, *platforms.values()])
+        if removed:
+            LOG.info('skill copies replaced by references: %s', removed)
+    except Exception:
+        LOG.exception('skill copy migration failed')
+    engine.skill_binders = [lambda cid, names: bind_feishu(feishu_settings_path, cid, names),
+                            lambda cid, names: bind_accounts(weixin, cid, names)]
+    engine.skill_binders += [lambda cid, names, c=channel: bind_accounts(c, cid, names)
+                             for channel in platforms.values()]
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port),
         make_handler(store, engine, base_url,

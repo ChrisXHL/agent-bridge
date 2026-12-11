@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -76,6 +77,9 @@ class FeishuSupervisor:
         with self.connection_lock:
             try:
                 with log_path.open("rb") as log_file:
+                    # scripts/rotate-bridge-logs.py truncates in place; restart reading.
+                    if os.fstat(log_file.fileno()).st_size < self.log_offset:
+                        self.log_offset = 0
                     log_file.seek(self.log_offset)
                     while True:
                         start = log_file.tell()

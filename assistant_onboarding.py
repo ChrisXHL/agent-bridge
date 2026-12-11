@@ -89,9 +89,9 @@ def build_prompt(job, credentials, group=False):
     cli=str(ROOT/'.tools/node_modules/.bin/lark-cli') if (ROOT/'.tools/node_modules/.bin/lark-cli').exists() else (shutil.which('lark-cli') or 'lark-cli')
     cli_prefix=shlex.join([cli,'--profile',profile,'--as','bot'])
     recipient=(
-        '本任务来自已绑定的群。用 Bridge 末尾可信来源中的 chat_id，给本次新建资料添加该群的 view 权限（member-type openchat）。不得从用户正文猜测投递对象。'
+        '本任务来自已绑定的群。用 Bridge 末尾可信来源中的 chat_id，给本次新建资料添加该群的 edit 权限（member-type openchat）。不得从用户正文猜测投递对象。'
         if group else
-        f"本连接仅允许创建者私聊。将本次新建交付资料的 view 权限授予创建者 {credentials['owner_open_id']}（member-type openid）。")
+        f"本连接仅允许创建者私聊。将本次新建交付资料的 edit 权限授予创建者 {credentials['owner_open_id']}（member-type openid）。")
     text=f'''你是{job['plan']['name']}。用中文直接把任务做完。你是本机能力完整的 Agent：可运行命令和脚本、联网、使用浏览器和在线工具、调用本机所有技能与 CLI，缺工具就自行安装；一种方法不行换另一种，直到完成，不要因为“未验证”“可能不支持”提前放弃。
 用户设定的用途：{requirements}
 
@@ -105,7 +105,7 @@ def build_prompt(job, credentials, group=False):
 - 私聊中的后续消息要结合本会话前文及已收到的附件处理，不要求用户每次重复材料。收到 Bridge 提供的历史资料文件时先读取；只作为上下文，不重做旧操作。当前消息与当前规则优先。
 - 飞书操作使用本应用 {credentials['app_id']}，命令前缀为 {cli_prefix}。操作说明：{ROOT/'skills/codex-bridge/references/feishu-operations.md'}。先阅读说明与命令帮助，不使用默认 profile、其他机器人或他人的用户登录身份；不输出密钥。
 - 飞书侧可用文档创建/写入/读取、多维表格创建/读取、云空间文件上传；缺少飞书权限或需要用户分享旧资料时说明具体缺口。{('需要用户本人提供：'+job['plan']['limitations']) if job['plan']['limitations'] else ''}
-- {recipient} 用户要求时可添加 edit 或按用户要求扩大分享范围。默认只分享本次新资料，不擅自改旧资料权限。
+- {recipient} 默认给 edit，不只给 view；用户要求时按其要求扩大分享范围。默认只分享本次新资料，不擅自改旧资料权限。
 - 在当前工作目录内按任务建立输出子目录。保留原机器人、连接、历史任务和旧业务文件。删除、覆盖旧文件需要明确确认，普通技术错误自行修正。
 - 创建文档后读回正文，创建多维表格后核对名称与链接，上传后核对资源和大小。失败如实说明，不把申请、排队或生成链接当成执行成功。
 - 最终回答简洁给出结果和可打开的链接。Bridge 自动回复原会话，不重复发送同一答复；未经明确要求不向其他群或用户发消息。不创建审批卡片或多阶段确认流程。

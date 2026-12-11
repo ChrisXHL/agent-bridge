@@ -20,6 +20,11 @@ FAKE = textwrap.dedent('''\
     sid = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
     print(json.dumps({"type": "system", "subtype": "init", "session_id": sid, "tools": []}), flush=True)
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+    ticks = int(os.environ.get("FAKE_TICKS", "0"))
+    tick_sleep = float(os.environ.get("FAKE_TICK_SLEEP", "0.4"))
+    for i in range(ticks):
+        time.sleep(tick_sleep)
+        print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"step {i}"}]}}), flush=True)
     reply = ("continued:" if "系统说明" in msg else "done:") + msg[:20]
     print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply}), flush=True)
@@ -90,6 +95,34 @@ class DurableClaudeTests(unittest.TestCase):
         new = self.transport(); time.sleep(0.5)
         self.assertTrue(new.interrupt(th))
         self.wait(new, th, status="interrupted")
+
+    def test_active_output_survives_past_idle_timeout(self):
+        os.environ["FAKE_TICKS"] = "5"; self.addCleanup(os.environ.pop, "FAKE_TICKS", None)
+        os.environ["FAKE_TICK_SLEEP"] = "0.5"; self.addCleanup(os.environ.pop, "FAKE_TICK_SLEEP", None)
+        with patch.object(claude_runtime, "IDLE_TIMEOUT", 1.5), patch.object(claude_runtime, "TURN_TIMEOUT", 20):
+            t = self.transport(); th = t.start_thread(str(self.cwd))
+            t.send(th, "steady work")
+            turn = self.wait(t, th, status="completed", timeout=15)
+            self.assertEqual(turn["items"][-1]["text"], "done:steady work")
+
+    def test_silent_hang_triggers_idle_timeout(self):
+        os.environ["FAKE_SLEEP"] = "30"; self.addCleanup(os.environ.pop, "FAKE_SLEEP", None)
+        with patch.object(claude_runtime, "IDLE_TIMEOUT", 1.5), patch.object(claude_runtime, "TURN_TIMEOUT", 60):
+            t = self.transport(); th = t.start_thread(str(self.cwd))
+            t.send(th, "hung job")
+            turn = self.wait(t, th, status="failed", timeout=15)
+            self.assertIn("Claude Code 执行超时", turn["error"])
+            self.assertIn("长时间无输出", turn["error"])
+
+    def test_wall_clock_cap_triggers_even_with_output(self):
+        os.environ["FAKE_TICKS"] = "30"; self.addCleanup(os.environ.pop, "FAKE_TICKS", None)
+        os.environ["FAKE_TICK_SLEEP"] = "0.4"; self.addCleanup(os.environ.pop, "FAKE_TICK_SLEEP", None)
+        with patch.object(claude_runtime, "IDLE_TIMEOUT", 10), patch.object(claude_runtime, "TURN_TIMEOUT", 1.8):
+            t = self.transport(); th = t.start_thread(str(self.cwd))
+            t.send(th, "runaway job")
+            turn = self.wait(t, th, status="failed", timeout=15)
+            self.assertIn("Claude Code 执行超时", turn["error"])
+            self.assertIn("超过单轮时长上限", turn["error"])
 
 
 if __name__ == "__main__":

@@ -61,7 +61,7 @@ class AssistantScheduleTests(unittest.TestCase):
 
     def request(self, mid, action='create', **kwargs):
         at = (datetime.now(ZoneInfo('Asia/Taipei')) + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M')
-        return {'source_id': mid, 'token': capability(self.config, mid, 'ou_creator'), 'action': action,
+        return {'source_id': mid, 'token': capability(self.config, mid, kwargs.get('sender', 'ou_creator')), 'action': action,
                 'at': kwargs.get('at', at), 'timezone': 'Asia/Taipei', 'repeat': kwargs.get('repeat', 'once'),
                 'task': kwargs.get('task', '整理新资料并说明重点'), 'id': kwargs.get('id', '')}
 
@@ -321,11 +321,36 @@ class AssistantScheduleTests(unittest.TestCase):
         self.adapter.pump_once()
         self.assertIn(('group', 'oc_team', '群里的结果'), self.sender.sent)
 
-    def test_other_member_and_ordinary_message_cannot_create_schedule(self):
+    def test_group_member_can_manage_group_schedules_but_not_private_ones(self):
+        # User's choice 2026-12-02: every member of a connected group may change its schedules.
+        owner_item = self.receive('om_owner_group_schedule', group=True)
+        owner_schedule = manage(self.groups, self.request(owner_item['message_id']))
+        private_item = self.receive('om_owner_private_schedule')
+        private_schedule = manage(self.groups, self.request(private_item['message_id']))
         member = self.receive('om_member_schedule', sender='ou_member', group=True)
-        self.assertNotIn('assistant-schedule.py', member['prompt'])
-        with self.assertRaises(BridgeError):
-            manage(self.groups, self.request(member['message_id']))
+        self.assertIn('assistant-schedule.py', member['prompt'])
+        self.assertIn('当前群成员可用', member['prompt'])
+        created = manage(self.groups, self.request(member['message_id'], sender='ou_member'))
+        self.assertTrue(created['created'])
+        with self.inbox.db() as db:
+            row = db.execute('SELECT owner_id,requested_by FROM assistant_schedules WHERE id=?',
+                             (created['id'],)).fetchone()
+        self.assertEqual((row['owner_id'], row['requested_by']), ('ou_creator', 'ou_member'))
+        listed = {s['id'] for s in manage(self.groups, self.request(member['message_id'], action='list', sender='ou_member'))['schedules']}
+        self.assertEqual(listed, {owner_schedule['id'], created['id']})
+        with self.assertRaises(BridgeError) as error:
+            manage(self.groups, self.request(member['message_id'], action='cancel', id=private_schedule['id'], sender='ou_member'))
+        self.assertEqual(error.exception.code, 'schedule_not_found')
+        self.assertTrue(manage(self.groups, self.request(member['message_id'], action='cancel',
+                                                         id=owner_schedule['id'], sender='ou_member'))['cancelled'])
+        with self.inbox.db() as db:
+            db.execute('UPDATE assistant_schedules SET next_run=? WHERE id=?', (time.time() - 1, created['id']))
+        fire_due(self.inbox, self.config)
+        with self.inbox.db() as db:
+            fired = db.execute('SELECT last_message_id FROM assistant_schedules WHERE id=?', (created['id'],)).fetchone()
+        self.assertTrue(fired['last_message_id'])
+
+    def test_ordinary_message_cannot_create_schedule(self):
         ordinary = self.receive('om_ordinary', text='帮我整理资料')
         self.assertNotIn('assistant-schedule.py', ordinary['prompt'])
         with self.assertRaises(BridgeError):

@@ -147,7 +147,7 @@ def validate(bundle):
             required = {'app_id', 'app_secret', 'kind', 'name', 'prompt_template', 'allowed_open_ids',
                         'project_path', 'backend', 'groups'}
             if (not isinstance(app, dict) or not required <= set(app)
-                    or set(app) - required - {'self_update_rule', 'self_update_owner_open_id', 'prompt_policy_version'}
+                    or set(app) - required - {'self_update_rule', 'self_update_owner_open_id', 'prompt_policy_version', 'skills'}
                     or ('prompt_policy_version' in app and not is_shared(app))
                     or not isinstance(app['app_id'], str) or not re.fullmatch(r'cli_[a-z0-9]{16}', app['app_id'])
                     or app['app_id'] in seen or app['kind'] != 'standard'
@@ -155,7 +155,7 @@ def validate(bundle):
                     or any(ord(c) < 32 for c in app['app_secret'])
                     or not isinstance(app['name'], str) or not 1 <= len(app['name'].strip()) <= 60
                     or any(ord(c) < 32 for c in app['name'])
-                    or app['backend'] not in ('codex', 'claude')
+                    or app['backend'] not in ('codex', 'claude', 'gemini')
                     or not isinstance(app['allowed_open_ids'], list) or len(app['allowed_open_ids']) > 100
                     or any(not isinstance(x, str) or not re.fullmatch(r'ou_[A-Za-z0-9_-]{1,125}', x)
                            for x in app['allowed_open_ids'])
@@ -172,7 +172,7 @@ def validate(bundle):
                             'topic_collaboration', 'project_path', 'backend', 'self_update_rule'}
                         or not isinstance(group['chat_id'], str)
                         or not re.fullmatch(r'oc_[A-Za-z0-9_-]{1,125}', group['chat_id'])
-                        or group['chat_id'] in chats or group['backend'] not in ('codex', 'claude')
+                        or group['chat_id'] in chats or group['backend'] not in ('codex', 'claude', 'gemini')
                         or not isinstance(group['name'], str) or not 1 <= len(group['name']) <= 60
                         or not isinstance(group['project_path'], str) or len(group['project_path']) > 4096
                         or type(group['enabled']) is not bool or type(group['topic_collaboration']) is not bool):
@@ -235,6 +235,9 @@ def run_cli(argv, secret=None):
 
 
 def backend_ready(backend):
+    if backend == 'gemini':
+        from gemini_runtime import signed_in  # the 'gemini' backend now runs agy
+        return signed_in()
     binary = shutil.which(backend)
     if not binary and backend == 'codex':
         from codex_runtime import resolve_codex_binary

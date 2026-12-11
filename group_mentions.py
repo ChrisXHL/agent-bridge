@@ -56,13 +56,19 @@ class GroupMentions:
         return found
 
     def members(self, cfg, chat):
+        """People and bots in the chat. Feishu's member list omits bots, so non-Bridge
+        bots (e.g. another team's assistant) come from the separate bots endpoint."""
         sender = self.c.topics.sender_factory(cfg['app_id'], cfg['app_secret'])
-        if not hasattr(sender, 'list_chat_members'):
-            return []
-        try:
-            return sender.list_chat_members(chat)
-        except Exception:
-            return []
+        found = []
+        for method in ('list_chat_members', 'list_chat_bots'):
+            if not hasattr(sender, method):
+                continue
+            try:
+                found += [m for m in getattr(sender, method)(chat)
+                          if all(m.get('open_id') != f.get('open_id') for f in found)]
+            except Exception:
+                continue
+        return found
 
     def resolve(self, session, data, actor_cfg, chat):
         targets = []

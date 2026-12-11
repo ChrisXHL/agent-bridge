@@ -80,7 +80,8 @@ def apply_template_file(bundle, base, target_ref, inspect=False, api=None, home=
     if assistant['backend'] != target.get('execution_backend'):
         warnings.append('source_backend_not_inherited')
     same = (target.get('prompt_template') == local['assistant']['prompt_template']
-            and target.get('self_update_rule', '') == assistant['self_update_rule'])
+            and target.get('self_update_rule', '') == assistant['self_update_rule']
+            and {x['name'] for x in assistant.get('skills') or []} <= set(target.get('skills') or []))
     if same:
         return outcome('already_applied', [{**result, 'modified': False}], warnings)
     if inspect:

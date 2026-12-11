@@ -111,10 +111,21 @@ REPLY_FORMAT = (
     "内容含表格、多级结构、超过约 500 字，或需要保存、评审、后续修改时，"
     "写成飞书文档（文档里可以正常使用 markdown），聊天里只发 3 到 5 行结论和文档链接。"
 )
-TURN_TIMEOUT = int(os.getenv("CLAUDE_TURN_TIMEOUT", str(4 * 3600)))
+TURN_TIMEOUT = int(os.getenv("CLAUDE_TURN_TIMEOUT", str(12 * 3600)))
+IDLE_TIMEOUT = int(os.getenv("CLAUDE_IDLE_TIMEOUT", str(2 * 3600)))
+TIMEOUT_KILL_GRACE = 15
 # Host-session variables must not leak into service-launched turns.
 _STRIP_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
               "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+
+
+def ensure_run_columns(db):
+    """Local patch: the model / effort a turn was asked to run with, kept so retries and
+    restart recovery relaunch it the same way."""
+    columns = {row[1] for row in db.execute('PRAGMA table_info(turns)')}
+    for name in ('req_model', 'req_effort'):
+        if name not in columns:
+            db.execute(f'ALTER TABLE turns ADD COLUMN {name} TEXT')
 
 
 def resolve_claude_binary(explicit=None):
@@ -218,11 +229,34 @@ def _alive(pid, marker):
     return bool(out) and not out.startswith("Z") and marker in out
 
 
-def _killpg(pid):
+def _killpg(pid, sig=signal.SIGTERM):
     try:
-        os.killpg(pid, signal.SIGTERM)
+        os.killpg(pid, sig)
     except OSError:
         pass
+
+
+def _initial_activity(started, paths):
+    """Seed last-activity time from existing output files so reattaching does not mask an already-hung turn."""
+    latest = float(started)
+    for path in paths:
+        try:
+            st = os.stat(path)
+            if st.st_size > 0 and st.st_mtime > latest:
+                latest = st.st_mtime
+        except OSError:
+            pass
+    return min(latest, time.time())
+
+
+def _file_sizes(paths):
+    sizes = {}
+    for path in paths:
+        try:
+            sizes[path] = os.path.getsize(path)
+        except OSError:
+            sizes[path] = 0
+    return sizes
 
 
 class ClaudeTransport:
@@ -251,6 +285,7 @@ class ClaudeTransport:
                                ('resumes', 'INTEGER NOT NULL DEFAULT 0')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE turns ADD COLUMN {name} {kind}')
+            ensure_run_columns(db)
         # Local patch: turns run detached and write to files, so they outlive a
         # Bridge restart. On startup, reattach to live turns and continue lost ones.
         self.turn_dir = Path(state_dir) / "claude-turns"
@@ -319,7 +354,7 @@ class ClaudeTransport:
             db.execute("INSERT INTO threads VALUES (?,?,0,?)", (thread_id, cwd, time.time()))
         return thread_id
 
-    def send(self, thread_id, message):
+    def send(self, thread_id, message, model=None, effort=None):
         with self._db() as db:
             thread = db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
             if not thread:
@@ -328,13 +363,20 @@ class ClaudeTransport:
                 raise RuntimeError("Claude thread already has an active turn")
             seq = db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM turns WHERE thread_id=?", (thread_id,)).fetchone()[0]
             turn_id = str(uuid.uuid4())
-            db.execute("INSERT INTO turns (id,thread_id,seq,status,user_text,started_at) VALUES (?,?,?,?,?,?)",
-                       (turn_id, thread_id, seq, "inProgress", message, time.time()))
+            db.execute("INSERT INTO turns (id,thread_id,seq,status,user_text,started_at,req_model,req_effort) "
+                       "VALUES (?,?,?,?,?,?,?,?)",
+                       (turn_id, thread_id, seq, "inProgress", message, time.time(), model or None, effort or None))
         worker = threading.Thread(target=self._run, args=(dict(thread), turn_id, message), daemon=True)
         worker.start()
         return turn_id
 
-    def _command(self, thread):
+    def _turn_run(self, turn_id):
+        with self._db() as db:
+            row = db.execute("SELECT req_model,req_effort FROM turns WHERE id=?", (turn_id,)).fetchone()
+        return {'model': row[0], 'effort': row[1]} if row else {}
+
+    def _command(self, thread, run=None):
+        run = run or {}
         cmd = [self.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
                "--permission-mode", self.permission_mode,
                "--settings", permission_settings(self._mcp_for_turn(thread["cwd"]), thread["cwd"]),
@@ -343,8 +385,11 @@ class ClaudeTransport:
         for extra in (Path(self.path).parent, Path(__file__).resolve().parent):
             cmd += ["--add-dir", str(extra)]
         cmd += ["--resume", thread["id"]] if thread["session_started"] else ["--session-id", thread["id"]]
-        if self.model:
-            cmd += ["--model", self.model]
+        model = run.get('model') or self.model
+        if model:
+            cmd += ["--model", model]
+        if run.get('effort'):
+            cmd += ["--effort", run['effort']]
         return cmd
 
     def _run(self, thread, turn_id, message):
@@ -354,7 +399,7 @@ class ClaudeTransport:
             with tempfile.TemporaryFile() as stdin, open(out_path, "ab") as out, \
                     open(out_path.with_suffix(".err"), "ab") as err:
                 stdin.write(message.encode()); stdin.seek(0)
-                proc = subprocess.Popen(self._command(thread), cwd=thread["cwd"], stdin=stdin, stdout=out,
+                proc = subprocess.Popen(self._command(thread, self._turn_run(turn_id)), cwd=thread["cwd"], stdin=stdin, stdout=out,
                                         stderr=err, env=child_env(), start_new_session=True)
             with self._db() as db:
                 db.execute("UPDATE turns SET pid=?,out_path=? WHERE id=?", (proc.pid, str(out_path), turn_id))
@@ -371,11 +416,29 @@ class ClaudeTransport:
         with self._db() as db:
             started = db.execute("SELECT started_at FROM turns WHERE id=?", (turn_id,)).fetchone()[0]
         result, last_text, buffer, offset, code = None, None, b"", 0, None
+        err_path = str(Path(out_path).with_suffix(".err"))
+        last_activity = _initial_activity(started, (out_path, err_path))
+        watched_sizes = _file_sizes((err_path,))
+        first_read = True
+        timed_out, kill_at = None, None
         try:
             while True:
                 alive = proc.poll() is None if proc else _alive(pid, thread["id"])
                 with open(out_path, "rb") as f:
                     f.seek(offset); chunk = f.read(); offset += len(chunk)
+                now = time.time()
+                if first_read:
+                    first_read = False
+                elif chunk:
+                    last_activity = now
+                for p, prev_size in list(watched_sizes.items()):
+                    try:
+                        cur_size = os.path.getsize(p)
+                    except OSError:
+                        cur_size = 0
+                    if cur_size > prev_size:
+                        watched_sizes[p] = cur_size
+                        last_activity = now
                 buffer += chunk
                 *lines, buffer = buffer.split(b"\n")
                 for line in lines:
@@ -406,8 +469,19 @@ class ClaudeTransport:
                 if not alive:
                     code = proc.wait() if proc else None
                     break
-                if time.time() - started > TURN_TIMEOUT:
-                    _killpg(pid)
+                if not timed_out:
+                    if IDLE_TIMEOUT > 0 and now - last_activity > IDLE_TIMEOUT:
+                        timed_out = "idle"
+                    elif TURN_TIMEOUT > 0 and now - started > TURN_TIMEOUT:
+                        timed_out = "wall"
+                if timed_out:
+                    if kill_at is None:
+                        LOG.warning("claude turn timeout (%s) turn=%s pid=%s elapsed=%.0fs idle=%.0fs",
+                                    timed_out, turn_id, pid, now - started, now - last_activity)
+                        _killpg(pid, signal.SIGTERM)
+                        kill_at = now
+                    elif now - kill_at > TIMEOUT_KILL_GRACE:
+                        _killpg(pid, signal.SIGKILL)
                 time.sleep(0.5)
         except Exception:
             LOG.exception("claude turn watcher crashed turn=%s", turn_id)
@@ -426,8 +500,9 @@ class ClaudeTransport:
             self._finish(turn_id, "failed", None, result.get("result") or result.get("subtype") or "Claude Code 执行失败")
         elif turn_id in self.interrupting:
             self._finish(turn_id, "interrupted", None, "Claude Code 执行被终止")
-        elif time.time() - started > TURN_TIMEOUT:
-            self._finish(turn_id, "failed", None, "Claude Code 执行超时")
+        elif timed_out:
+            reason = "长时间无输出" if timed_out == "idle" else "超过单轮时长上限"
+            self._finish(turn_id, "failed", None, f"Claude Code 执行超时（{reason}）")
         elif self._retry_with_token(thread, turn_id, row, {"result": self._err_tail(out_path)}, last_text):
             return
         elif row["resumes"] < MAX_RESUMES:
@@ -505,6 +580,37 @@ class ClaudeTransport:
     def _mark_started(self, thread_id):
         with self._db() as db:
             db.execute("UPDATE threads SET session_started=1 WHERE id=?", (thread_id,))
+
+    def thread_cwd(self, thread_id):
+        with self._db() as db:
+            row = db.execute("SELECT cwd FROM threads WHERE id=?", (thread_id,)).fetchone()
+        return row[0] if row else None
+
+    def _turn_events(self, turn_id):
+        for path in sorted(self.turn_dir.glob(f"{turn_id}.*.jsonl")):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(event, dict):
+                            yield event
+            except OSError:
+                continue
+
+    def skill_refs(self, thread_id, turn_id):
+        """Skills a finished turn used (local patch: auto-binding), from its stream-json output."""
+        from assistant_skills import refs_from_tool
+        refs = []
+        for event in self._turn_events(turn_id):
+            if event.get("type") != "assistant":
+                continue
+            for block in (event.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    refs += refs_from_tool(block.get("name"), block.get("input") or {})
+        return refs
 
     @staticmethod
     def _kill(proc):
